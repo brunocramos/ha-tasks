@@ -1,0 +1,67 @@
+# DENY BY DEFAULT. Everything is ignored unless explicitly allowed below.
+#
+# This is inverted from the usual .gitignore on purpose. Listing what to EXCLUDE
+# means anything you forget gets published; listing what to INCLUDE means
+# anything you forget is simply withheld. The cost of being wrong drops from
+# "rotate a credential" to "add one more line here".
+*
+
+# Directories have to be walkable for the allows below to match inside them.
+!*/
+
+# Source and documentation
+!*.md
+!*.py
+!*.js
+!*.mjs
+!*.ts
+!*.css
+!*.html
+!*.yaml
+!*.yml
+!*.json
+!*.toml
+!*.txt
+!*.sh
+!*.sql
+
+# Repo furniture
+!.gitignore
+!.gitattributes
+!.githooks/
+!.githooks/*
+!LICENSE
+!Makefile
+
+# ── RE-DENY. These match an allow above but must never be committed. ───────
+# Order matters: a later rule wins, so these come last.
+secrets.yaml
+secrets.*.yaml
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+known_hosts
+authorized_keys
+credentials*.json
+*token*.json
+*.secret
+*.secret.*
+.storage/
+__pycache__/
+*.pyc
+node_modules/
+.DS_Store
+
+# ── ALLOW: the distributable ─────────────────────────────────────────────────
+!README.md
+!LICENSE
+!hacs.json
+!dist/**/*.js
+!packages/**/*.yaml
+!dashboards/**/*.yaml
+!docs/**/*.md

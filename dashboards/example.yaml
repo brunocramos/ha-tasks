@@ -1,0 +1,39 @@
+# A complete working dashboard. Register it in configuration.yaml:
+#
+#   lovelace:
+#     dashboards:
+#       tasks-dashboard:
+#         mode: yaml
+#         title: "🧸 Tasks"
+#         icon: mdi:checkbox-multiple-marked-circle-outline
+#         show_in_sidebar: true
+#         filename: dashboards/example.yaml
+title: 🧸 Tasks
+views:
+  - title: Tasks
+    path: tasks
+    type: sections
+    max_columns: 1
+    sections:
+      - type: grid
+        cards:
+          - type: custom:family-tasks-card
+            title: Family tasks
+            default_view: day
+            recurring_list: todo.tasks_recurring
+            owners:
+              - id: alice
+                name: Alice
+                list: todo.tasks_alice
+                color: sky
+                avatar: "👧"
+              - id: bob
+                name: Bob
+                list: todo.tasks_bob
+                color: peach
+                avatar: "🧒"
+              - id: family
+                name: Everyone
+                list: todo.tasks_family
+                color: mint
+                avatar: "🏠"

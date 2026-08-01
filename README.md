@@ -1,0 +1,215 @@
+# ha-family-tasks
+
+A family task board for Home Assistant that a four-year-old can operate.
+
+Day and week views, one colour and one big picture per task, tap-to-tick with a
+confetti puff, and a full-board celebration when a day is cleared. Built on
+`local_todo`, so your tasks are ordinary Home Assistant to-do items — backed up,
+restorable, and editable from the native To-do panel if the card ever breaks.
+
+## Why this exists
+
+Home Assistant's built-in to-do card is a list of text. Fine for a shopping
+list, useless as a family chore board: nothing is colour-coded, a pre-reader
+cannot tell whose task is whose, and an overdue task looks exactly like one due
+next week. The commercial answer is a Skylight Calendar or a Cozi subscription.
+This is the same idea, running locally, on hardware you already own.
+
+## What it does
+
+- **Day and week views**, one tap apart.
+- **Per-person chips** with a live "how many left" count; tap to filter.
+- **Carry-over with visible lateness** — an unfinished task appears in *today's*
+  column with a red border and "3 days late".
+- **Repeating tasks** — daily, weekdays, weekends, weekly, fortnightly, monthly,
+  or an explicit set like `mon,wed,fri`.
+- **Big pictures, not words.** Emoji by default; any `mdi:` icon also works.
+- **Ten pastel colours**, chosen to stay legible on a dimmed wall tablet.
+- **Celebrations** — confetti per task, a full-board party when a day is cleared.
+- **A delete confirmation**, because a wall panel at child height is one stray
+  finger away from losing a task.
+- **Responsive.** Verified at 390 px; the week view stacks rather than hiding
+  days behind a horizontal scroll nobody discovers.
+
+## What it deliberately does not do
+
+- **No notifications yet.** The counter sensors expose `overdue` and
+  `overdue_titles` precisely so you can build them.
+- **No points, stars or rewards.** See [Ideas](#ideas-not-yet-built).
+- **No cloud, no account, no subscription.**
+
+---
+
+## How it works
+
+```
+todo.tasks_<person>     one item = one task on one day     ← instances
+todo.tasks_recurring    one item = one repeating series    ← templates
+```
+
+A to-do item has exactly four usable fields: `summary`, `description`, `due`,
+`status`. Owner, colour, icon and repeat rule have nowhere to live, so they ride
+in a trailing metadata line on `description`:
+
+```
+Two minutes, top and bottom
+::icon=🪥;color=mint;repeat=daily;key=a1b2c3
+```
+
+The card parses that line off and hides it; the native To-do panel shows it raw.
+That is the honest cost of not shipping a custom integration, and it buys a
+store Home Assistant already backs up and restores.
+
+### Two decisions worth knowing
+
+**Lateness is derived, never written.** Nothing moves a due date at midnight. An
+unfinished task keeps its original date and the card draws anything with
+`due < today` in today's column with a red badge. The obvious alternative — a
+nightly job rolling dates forward — is a state machine, and one that mutates on
+a schedule corrupts itself the first time a run is missed (HA down, host
+rebooting, DST). Deriving lateness has no run to miss.
+
+**Repeats are a template list, not a flag on the task.** Each series is one item
+on the recurring list whose `due` is the *next* date to materialise. The card
+creates the next instance the moment you tick a repeating task, so the UI never
+waits for a job; the automation is the reconcile half, covering tasks completed
+from the native To-do panel or while HA was down. A series that still has an
+unfinished instance open is **not** materialised again — that is what makes a
+neglected daily chore read "3 days late" instead of appearing three times.
+
+---
+
+## Install
+
+### 1. Create the lists
+
+**Settings → Devices & Services → + Add Integration → Local To-do.** Once per
+person, plus one for the repeat templates (`Tasks Alice`, `Tasks Bob`,
+`Tasks Family`, `Tasks Recurring`).
+
+These are **config entries, not YAML** — `local_todo` has no YAML platform, so
+the package cannot create them and restoring your config alone will not either.
+
+### 2. Install the card
+
+**HACS:** add this repo as a custom repository of type *Dashboard*. HACS
+registers the resource for you.
+
+**Manual:** copy `dist/family-tasks-card.js` to `config/www/my-cards/`, then
+**Settings → Dashboards → ⋮ → Resources → + Add**, URL
+`/local/my-cards/family-tasks-card.js`, type *JavaScript Module*.
+
+### 3. Install the package
+
+Copy `packages/family_tasks.yaml` into `config/packages/`, then **edit the four
+marked spots at the top of the file** — chiefly the `&task_lists` block, which
+everything else aliases, so it is one edit.
+
+Restart Home Assistant. A new package needs a full restart, not a reload.
+
+Then **turn on `input_boolean.tasks_recurrence_enabled`** — a brand-new
+`input_boolean` has no state to restore and comes up `off`. It is left without
+`initial:` on purpose: a kill switch that silently re-arms itself on every
+restart is not a kill switch.
+
+### 4. Add the card
+
+```yaml
+type: custom:family-tasks-card
+title: Family tasks
+default_view: day          # or "week"
+recurring_list: todo.tasks_recurring
+owners:
+  - id: alice
+    name: Alice
+    list: todo.tasks_alice
+    color: sky
+    avatar: "👧"
+  - id: bob
+    name: Bob
+    list: todo.tasks_bob
+    color: peach
+    avatar: "🧒"
+  - id: family
+    name: Everyone
+    list: todo.tasks_family
+    color: mint
+    avatar: "🏠"
+```
+
+`dashboards/example.yaml` is a complete working dashboard.
+
+| Option | Default | Notes |
+|---|---|---|
+| `title` | `Family tasks` | Heading |
+| `default_view` | `day` | `day` or `week` |
+| `recurring_list` | — | **Required.** The templates list |
+| `owners` | — | **Required.** `id`, `name`, `list`, `color`, `avatar` |
+
+**Palette:** `blush` `peach` `butter` `mint` `sage` `sky` `lilac` `rose` `sand`
+`aqua`.
+
+---
+
+## Repeat rules
+
+| Rule | Meaning |
+|---|---|
+| `daily` | Every day |
+| `weekdays` | Mon–Fri |
+| `weekends` | Sat–Sun |
+| `weekly` | Every 7 days |
+| `biweekly` | Every 14 days |
+| `monthly` | Same day next month, clamped (31 Jan → 28/29 Feb) |
+| `mon,wed,fri` | An explicit weekday set |
+
+> `nextOccurrence()` in the card and the `due_date:` Jinja in the package
+> implement the same rules. **Change one, change both.**
+
+## Sensors
+
+Optional, and not used by the card — it counts its own tiles, because a number
+that disagrees with the tiles under it is worse than no number. They exist so
+you can build notifications.
+
+| Entity | State | Attributes |
+|---|---|---|
+| `sensor.tasks_open_<person>` | Due today or earlier | `overdue`, `overdue_titles`, `total_open`, `list` |
+| `sensor.tasks_overdue_total` | Overdue across everyone | `by_list` |
+
+---
+
+## Gotchas
+
+**Trigger-based template entities need singular `trigger:` / `action:`.** The
+plural aliases automations have taken since 2024.10 are *not* accepted by the
+template platform, and it fails silently in the worst way: `check_config`
+returns valid, the entities are created, nothing is logged, and they sit at
+`unknown` forever. This cost a full restart cycle to find.
+
+**Never `new Date("2026-08-01")` in a fork of the card.** It parses as UTC
+midnight and renders as the previous day anywhere west of Greenwich. The card
+uses local `YYYY-MM-DD` strings and `parseYmd()` throughout.
+
+**Hard-refresh after updating the card.** Lovelace caches resources
+aggressively; bump `?v=` on the resource URL if it will not budge.
+
+---
+
+## Ideas, not yet built
+
+Ranked roughly by value over effort. PRs welcome.
+
+1. **Late-task notifications** — the sensors are already shaped for it.
+2. **Stars and a reward ledger** — the biggest thing Skylight and Cozi have that
+   this does not, and the main reason children engage.
+3. **Streaks** — "🔥 6 days running" per person.
+4. **Photo-proof completion.**
+5. **Drag to reschedule** in week view.
+6. **Sound on completion** through a media player.
+7. **Subtasks / routines** — "Get ready for bed" as an ordered checklist.
+8. **Kiosk-safe mode** — destructive controls behind a PIN.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,315 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# ha-family-tasks — backend package
+#
+# WHAT YOU MUST EDIT BEFORE THIS WORKS
+#
+#   1. Create your to-do lists first (Settings → Devices & Services →
+#      + Add Integration → "Local To-do"). One per person, plus ONE extra
+#      called something like "Tasks Recurring" that holds repeat templates.
+#      They are CONFIG ENTRIES — there is no `local_todo:` YAML platform, so
+#      this file cannot create them and a config restore will not either.
+#
+#   2. Replace the `&task_lists` block below with your own per-person lists.
+#      Everything else aliases it with `*task_lists`, so that is one edit.
+#      Do NOT put the recurring-templates list in it.
+#
+#   3. Replace `todo.tasks_recurring` with your templates list (3 places).
+#
+#   4. Rewrite the `sensor:` block at the bottom — one counter per person.
+#      These are optional; the card counts its own tiles for what it shows.
+#
+# HOW IT WORKS is documented in README.md. The two things worth knowing before
+# you change anything:
+#
+#   - Lateness is DERIVED, never written. Nothing moves a due date at midnight;
+#     an unfinished task keeps its date and the card draws it red in today's
+#     column. There is no rollover job, so there is no run to miss.
+#
+#   - Repeats live as templates on their own list, whose `due` is the NEXT date
+#     to materialise. The card rolls a series forward the instant you tick it;
+#     the automation below is the reconcile half, for tasks completed from the
+#     native To-do panel or while Home Assistant was down.
+# ─────────────────────────────────────────────────────────────────────────────
+
+input_boolean:
+  tasks_recurrence_enabled:
+    name: Task recurrence engine
+    icon: mdi:calendar-refresh
+    # A kill switch that is reachable from the 🪄 dashboard. If the reconcile
+    # ever starts producing junk, someone at 23:00 needs a toggle, not a git
+    # checkout.
+
+automation:
+  # ───────────────────────────────────────────────────────────────────────────
+  # Materialise repeating tasks from their templates.
+  #
+  # The card already creates the next instance the moment you tick a repeating
+  # task, so this is the RECONCILE half of that pair (HA_CONTEXT.md: every
+  # event-driven state machine gets a time_pattern reconcile so a missed event
+  # self-heals). It is what makes a task completed from the native To-do panel,
+  # or while HA was down, still come back.
+  #
+  # mode: queued because two triggers can land together at 00:05 on a restart,
+  # and `single` would DROP one rather than queue it.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: tasks_materialise_recurring
+    alias: "Tasks: materialise recurring tasks"
+    description: >-
+      Reads todo.tasks_recurring and creates today's instance of any series that
+      has come due, then advances the template to its next occurrence. Skips a
+      series that still has an unfinished instance open, so an unloved chore
+      shows as "3 days late" instead of breeding three copies.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: time
+        at: "00:05:00"
+      - trigger: homeassistant
+        event: start
+      - trigger: time_pattern
+        # Hourly safety net: covers HA being asleep at 00:05, and a template
+        # edited by hand mid-afternoon.
+        hours: "/1"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.tasks_recurrence_enabled
+        state: "on"
+    actions:
+      - alias: "Read the repeat templates"
+        action: todo.get_items
+        target:
+          entity_id: todo.tasks_recurring
+        data:
+          status: needs_action
+        response_variable: tpl_result
+
+      - alias: "Read every open instance, to avoid duplicating a series"
+        action: todo.get_items
+        target:
+          entity_id:
+            &task_lists
+            - todo.tasks_bruno      # ← EDIT: one entry per person
+            - todo.tasks_leticia
+            - todo.tasks_family
+        data:
+          status: needs_action
+        response_variable: open_result
+
+      - variables:
+          today: "{{ now().strftime('%Y-%m-%d') }}"
+          # Series keys that already have an unfinished instance somewhere.
+          open_keys: >-
+            {% set ns = namespace(k=[]) %}
+            {% for _, payload in open_result.items() %}
+              {% for it in payload['items'] %}
+                {% set line = (it.description or '').split('\n') | last %}
+                {% set k = line | regex_findall('key=([^;]+)') | first | default('') %}
+                {% if k %}{% set ns.k = ns.k + [k] %}{% endif %}
+              {% endfor %}
+            {% endfor %}
+            {{ ns.k }}
+          # Templates that have come due and are not already represented.
+          due_now: >-
+            {% set ns = namespace(out=[]) %}
+            {% for it in tpl_result['todo.tasks_recurring']['items'] %}
+              {% set due = (it.due | string)[:10] %}
+              {% set line = (it.description or '').split('\n') | last %}
+              {% set k = line | regex_findall('key=([^;]+)') | first | default('') %}
+              {% if due and due <= today and k not in open_keys %}
+                {% set ns.out = ns.out + [it] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.out }}
+
+      - alias: "Create one instance per due series"
+        repeat:
+          for_each: "{{ due_now }}"
+          sequence:
+            - variables:
+                meta_line: "{{ (repeat.item.description or '').split('\n') | last }}"
+                note: >-
+                  {% set lines = (repeat.item.description or '').split('\n') %}
+                  {{ lines[:-1] | join('\n') | trim if lines | last is match('^::') else (repeat.item.description or '') | trim }}
+                owner_list: >-
+                  {{ meta_line | regex_findall('owner=([^;]+)') | first | default('todo.tasks_family') }}
+                rule: >-
+                  {{ meta_line | regex_findall('repeat=([^;]+)') | first | default('') }}
+                due: "{{ (repeat.item.due | string)[:10] }}"
+                # Instance metadata is the template's, minus `owner` — an
+                # instance already knows its list by living on it, and a stray
+                # owner= would make the card treat it as a template.
+                inst_meta: >-
+                  {{ meta_line
+                     | regex_replace(';?owner=[^;]+', '')
+                     | regex_replace('^::', '') }}
+
+            - alias: "Give the owner today's copy"
+              action: todo.add_item
+              target:
+                entity_id: "{{ owner_list }}"
+              data:
+                item: "{{ repeat.item.summary }}"
+                description: "{{ (note ~ '\n' if note else '') ~ '::' ~ inst_meta }}"
+                due_date: "{{ due }}"
+
+            - alias: "Advance the template past today"
+              # Deliberately computed from TODAY, not from the template's own
+              # due date: one pass then closes an arbitrary gap (HA off for a
+              # week) instead of crawling forward one occurrence per run.
+              action: todo.update_item
+              target:
+                entity_id: todo.tasks_recurring
+              data:
+                item: "{{ repeat.item.uid }}"
+                due_date: >-
+                  {% set d = today | as_datetime %}
+                  {% set base = due | as_datetime %}
+                  {% if rule == 'weekly' or rule == 'biweekly' %}
+                    {% set step = 7 if rule == 'weekly' else 14 %}
+                    {% set ns = namespace(c = base) %}
+                    {% for _ in range(400) %}
+                      {% if ns.c <= d %}{% set ns.c = ns.c + timedelta(days=step) %}{% endif %}
+                    {% endfor %}
+                    {{ ns.c.strftime('%Y-%m-%d') }}
+                  {% elif rule == 'monthly' %}
+                    {# same day next month, clamped: 31 Jan -> 28/29 Feb #}
+                    {% set ny = d.year + (1 if d.month == 12 else 0) %}
+                    {% set nm = 1 if d.month == 12 else d.month + 1 %}
+                    {% set ns = namespace(last = 28) %}
+                    {% for k in [29, 30, 31] %}
+                      {% if strptime('%04d-%02d-%02d' % (ny, nm, k), '%Y-%m-%d', default=none) is not none %}
+                        {% set ns.last = k %}
+                      {% endif %}
+                    {% endfor %}
+                    {{ '%04d-%02d-%02d' % (ny, nm, [base.day, ns.last] | min) }}
+                  {% else %}
+                    {# day-set rules: daily / weekdays / weekends / "mon,wed,fri" #}
+                    {% set map = {'daily': 'mon,tue,wed,thu,fri,sat,sun',
+                                  'weekdays': 'mon,tue,wed,thu,fri',
+                                  'weekends': 'sat,sun'} %}
+                    {% set allowed = map.get(rule, rule).split(',') | map('trim') | list %}
+                    {% set names = ['mon','tue','wed','thu','fri','sat','sun'] %}
+                    {% set ns = namespace(found = '') %}
+                    {% for i in range(1, 63) %}
+                      {% set c = d + timedelta(days=i) %}
+                      {% if not ns.found and names[c.weekday()] in allowed %}
+                        {% set ns.found = c.strftime('%Y-%m-%d') %}
+                      {% endif %}
+                    {% endfor %}
+                    {{ ns.found if ns.found else (d + timedelta(days=1)).strftime('%Y-%m-%d') }}
+                  {% endif %}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Per-person counters.
+#
+# The card counts its own tiles for the on-screen chips — a number that can
+# disagree with the tiles under it is worse than no number. These sensors exist
+# for everything OUTSIDE the card: dashboard headers, and the late-task
+# notifications that are the next phase of this work.
+#
+# Trigger-based, because a plain template sensor cannot enumerate todo items —
+# only `todo.get_items` can, and that is an action. Trigger-based sensors come
+# back as `unknown` after a restart (HA_CONTEXT.md), hence the
+# `homeassistant: start` trigger.
+# ─────────────────────────────────────────────────────────────────────────────
+template:
+  - trigger:
+      - trigger: homeassistant
+        event: start
+      - trigger: state
+        entity_id:
+          *task_lists
+      - trigger: time_pattern
+        minutes: "/5"
+      - trigger: time
+        at: "00:01:00"
+    action:
+      - action: todo.get_items
+        target:
+          entity_id:
+            *task_lists
+        data:
+          status: needs_action
+        response_variable: open_items
+      - variables:
+          today: "{{ now().strftime('%Y-%m-%d') }}"
+
+    sensor:
+      - name: "Tasks open Bruno"
+        unique_id: tasks_open_bruno
+        icon: mdi:clipboard-check-outline
+        state: >-
+          {{ open_items['todo.tasks_bruno']['items']
+             | selectattr('due', 'defined') | selectattr('due', 'le', today) | list | count
+             + open_items['todo.tasks_bruno']['items']
+             | rejectattr('due', 'defined') | list | count }}
+        attributes:
+          # `overdue` is the number that will drive notifications later; the
+          # titles ride along so the message can name them without a second pass.
+          overdue: >-
+            {{ open_items['todo.tasks_bruno']['items'] | selectattr('due', 'defined')
+               | selectattr('due', 'lt', today) | list | count }}
+          overdue_titles: >-
+            {{ open_items['todo.tasks_bruno']['items'] | selectattr('due', 'defined')
+               | selectattr('due', 'lt', today) | map(attribute='summary') | list }}
+          total_open: "{{ open_items['todo.tasks_bruno']['items'] | count }}"
+          list: "todo.tasks_bruno"
+
+      - name: "Tasks open Leticia"
+        unique_id: tasks_open_leticia
+        icon: mdi:clipboard-check-outline
+        state: >-
+          {{ open_items['todo.tasks_leticia']['items']
+             | selectattr('due', 'defined') | selectattr('due', 'le', today) | list | count
+             + open_items['todo.tasks_leticia']['items']
+             | rejectattr('due', 'defined') | list | count }}
+        attributes:
+          # `overdue` is the number that will drive notifications later; the
+          # titles ride along so the message can name them without a second pass.
+          overdue: >-
+            {{ open_items['todo.tasks_leticia']['items'] | selectattr('due', 'defined')
+               | selectattr('due', 'lt', today) | list | count }}
+          overdue_titles: >-
+            {{ open_items['todo.tasks_leticia']['items'] | selectattr('due', 'defined')
+               | selectattr('due', 'lt', today) | map(attribute='summary') | list }}
+          total_open: "{{ open_items['todo.tasks_leticia']['items'] | count }}"
+          list: "todo.tasks_leticia"
+
+      - name: "Tasks open Family"
+        unique_id: tasks_open_family
+        icon: mdi:clipboard-check-outline
+        state: >-
+          {{ open_items['todo.tasks_family']['items']
+             | selectattr('due', 'defined') | selectattr('due', 'le', today) | list | count
+             + open_items['todo.tasks_family']['items']
+             | rejectattr('due', 'defined') | list | count }}
+        attributes:
+          # `overdue` is the number that will drive notifications later; the
+          # titles ride along so the message can name them without a second pass.
+          overdue: >-
+            {{ open_items['todo.tasks_family']['items'] | selectattr('due', 'defined')
+               | selectattr('due', 'lt', today) | list | count }}
+          overdue_titles: >-
+            {{ open_items['todo.tasks_family']['items'] | selectattr('due', 'defined')
+               | selectattr('due', 'lt', today) | map(attribute='summary') | list }}
+          total_open: "{{ open_items['todo.tasks_family']['items'] | count }}"
+          list: "todo.tasks_family"
+
+      - name: "Tasks overdue total"
+        unique_id: tasks_overdue_total
+        icon: mdi:calendar-alert
+        state: >-
+          {% set ns = namespace(n=0) %}
+          {% for _, payload in open_items.items() %}
+            {% set ns.n = ns.n + (payload['items'] | selectattr('due', 'defined')
+                                  | selectattr('due', 'lt', today) | list | count) %}
+          {% endfor %}
+          {{ ns.n }}
+        attributes:
+          by_list: >-
+            {% set ns = namespace(d={}) %}
+            {% for eid, payload in open_items.items() %}
+              {% set ns.d = dict(ns.d, **{eid: payload['items'] | selectattr('due', 'defined')
+                                          | selectattr('due', 'lt', today) | list | count}) %}
+            {% endfor %}
+            {{ ns.d }}
