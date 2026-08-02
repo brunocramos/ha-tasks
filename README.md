@@ -46,8 +46,12 @@ This is the same idea, running locally, on hardware you already own.
 - **Scoreboard** — stars, streaks and today's progress per person.
 - **Report** — six weeks of due / done / late, completion rate, longest
   outstanding and busiest weekday.
-- **Kiosk-friendly** — a sticky top bar with a back button and page tabs, since
-  kiosk mode hides Home Assistant's own header.
+- **Kiosk-friendly** — a sticky top bar with Home / Overview buttons and page
+  tabs, since kiosk mode hides Home Assistant's own header.
+- **Light, dark or automatic** — the theme follows the clock if you want, and
+  the choice is saved **per Home Assistant user**, so it follows a person to
+  their phone instead of belonging to the browser.
+- **Date ranges** on the Scoreboard and Report, shared so both mean the same.
 - **Responsive.** Verified at 390 px; the week view stacks rather than hiding
   days behind a horizontal scroll nobody discovers.
 
@@ -197,7 +201,8 @@ owners:
 | `recurring_list` | — | **Required.** The templates list |
 | `owners` | — | **Required.** `id`, `name`, `list`, `color`, `avatar` |
 | `first_weekday` | `auto` | `auto` follows HA's locale; or name a day |
-| `back_path` | `/lovelace/0` | Where the top bar's back button goes |
+| `home_path` | `/lovelace/0` | Where the 🏠 button goes |
+| `overview_path` | `/lovelace/0` | Where the ☰ button goes |
 
 Mark one owner `shared: true` — that is where 🙋 up-for-grabs work parks. It must
 not be a person's list, or unassigned tasks would count toward their total. With
@@ -248,6 +253,18 @@ returns valid, the entities are created, nothing is logged, and they sit at
 **Never `new Date("2026-08-01")` in a fork of the card.** It parses as UTC
 midnight and renders as the previous day anywhere west of Greenwich. The card
 uses local `YYYY-MM-DD` strings and `parseYmd()` throughout.
+
+**Do not borrow Home Assistant's text colours.** The card paints its own
+background, so `--primary-text-color` (near-white under a dark theme) is close
+to invisible on it. All text resolves to the card's own `--ink1` / `--ink2`,
+which is also where dark mode is defined. `tools/check_card_contrast.mjs`
+measures all 17 pairs against WCAG AA — run it after changing any colour.
+
+**A todo entity's state is its count of INCOMPLETE items.** Anything that does
+not change that count — deleting a completed task, renaming, recolouring,
+reordering — fires no state event at all. Do not "optimise" the
+`todo/item/subscribe` subscriptions into state watching; that bug shipped once
+and made half the edits invisible across devices.
 
 **Do not add `touch-action: none` to the task tiles.** It is the tempting
 one-line "fix" for touch drag and it breaks scrolling: a finger starting on a

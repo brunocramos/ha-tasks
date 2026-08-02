@@ -25,7 +25,7 @@
  *    previous day west of Greenwich, which is exactly where this house is.
  */
 
-const CARD_VERSION = "1.3.0";
+const CARD_VERSION = "1.4.0";
 
 /* ── Pastel palette ────────────────────────────────────────────────────────
  * Chosen to stay legible on the wall iPad at reduced brightness: the tile
@@ -286,22 +286,130 @@ class FamilyTasksCard extends HTMLElement {
     const first = !this._hass;
     this._hass = hass;
     if (first) {
-      this._fetchAll();
+      this._loadPrefs();
+      this._subscribe();
       return;
     }
-    // Refetch when any watched list's state (its incomplete count) changes, or
-    // when another client edits an item — the todo entity fires an event we get
-    // for free via its `last_updated`.
-    const stamp = this._lists()
+    // Reward helpers are NOT todo entities, so nothing else here notices them.
+    // The scoreboard is made of these numbers; without this it sits stale until
+    // something unrelated forces a render.
+    const stamp = this._rewardEntities()
       .map((e) => {
         const s = hass.states[e];
-        return s ? `${s.state}@${s.last_updated}` : "?";
+        return s ? s.state : "?";
       })
       .join("|");
-    if (stamp !== this._stamp) {
-      this._stamp = stamp;
-      this._fetchAll();
+    if (stamp !== this._rewardStamp) {
+      this._rewardStamp = stamp;
+      if (!this._loading) this._render();
     }
+  }
+
+  /**
+   * Live item updates.
+   *
+   * REPLACES a "watch the entity's state for changes" scheme, which was subtly
+   * and badly broken: a todo entity's state is its count of INCOMPLETE items,
+   * so anything that does not change that count fires no state event at all.
+   * Verified against the live API — deleting a *completed* task left both
+   * `state` and `last_updated` untouched. So deleting, renaming, recolouring,
+   * restarring and reordering were all invisible to every other client, and to
+   * this one whenever the change came from elsewhere.
+   *
+   * `todo/item/subscribe` is what Home Assistant's own To-do panel uses: it
+   * pushes the whole list on every change, whatever changed. One subscription
+   * per list, torn down on disconnect.
+   */
+  async _subscribe() {
+    if (!this._hass || !this._config || this._subs) return;
+    this._subs = [];
+    for (const entity_id of this._lists()) {
+      try {
+        const unsub = await this._hass.connection.subscribeMessage(
+          (msg) => {
+            this._items = { ...this._items, [entity_id]: (msg && msg.items) || [] };
+            this._loading = false;
+            this._render();
+          },
+          { type: "todo/item/subscribe", entity_id }
+        );
+        this._subs.push(unsub);
+      } catch (err) {
+        // Older cores, or a list that vanished: fall back to a one-shot read so
+        // the board still works, just without live updates from other devices.
+        this._fetchAll();
+      }
+    }
+  }
+
+  /* ── Theme ───────────────────────────────────────────────────────────────
+   * Stored with `frontend/set_user_data`, which is Home Assistant's own
+   * per-user store: it is keyed to the logged-in account, not the browser, so
+   * the choice follows a person to their phone instead of being a localStorage
+   * setting each device learns separately. (localStorage would also be shared
+   * by everyone on the wall tablet, which is the opposite of "per user".)
+   */
+  async _loadPrefs() {
+    const fallback = { mode: "auto", dayStart: 7, nightStart: 19 };
+    try {
+      const r = await this._hass.callWS({ type: "frontend/get_user_data", key: "family_tasks" });
+      this._prefs = { ...fallback, ...((r && r.value) || {}) };
+    } catch (e) {
+      this._prefs = fallback;
+    }
+    this._applyTheme();
+    this._render();
+  }
+
+  async _savePrefs(patch) {
+    this._prefs = { ...(this._prefs || {}), ...patch };
+    this._applyTheme();
+    this._render();
+    try {
+      await this._hass.callWS({
+        type: "frontend/set_user_data",
+        key: "family_tasks",
+        value: this._prefs,
+      });
+    } catch (e) {
+      this._toast("Could not save the setting for next time.");
+    }
+  }
+
+  /** Is the board dark right now? */
+  _isNight() {
+    const p = this._prefs || { mode: "auto" };
+    if (p.mode === "dark") return true;
+    if (p.mode === "light") return false;
+    const h = new Date().getHours();
+    const day = Number(p.dayStart ?? 7);
+    const night = Number(p.nightStart ?? 19);
+    // Handles a night window that wraps past midnight (e.g. 22:00 → 06:00).
+    return day <= night ? h < day || h >= night : h < day && h >= night;
+  }
+
+  _applyTheme() {
+    const card = this.shadowRoot.querySelector("ha-card");
+    if (card) card.classList.toggle("night", this._isNight());
+    // In auto mode the board must cross over on its own — nobody reopens a wall
+    // panel at sunset. Checked once a minute; cheap, and only re-renders on a change.
+    if (this._themeTimer) clearInterval(this._themeTimer);
+    this._themeTimer = setInterval(() => {
+      const want = this._isNight();
+      if (want !== this._wasNight) {
+        this._wasNight = want;
+        const c = this.shadowRoot.querySelector("ha-card");
+        if (c) c.classList.toggle("night", want);
+      }
+    }, 60000);
+    this._wasNight = this._isNight();
+  }
+
+  _rewardEntities() {
+    return this._config.owners.flatMap((o) => [
+      `input_number.tasks_stars_${o.id}`,
+      `input_number.tasks_streak_${o.id}`,
+    ]);
   }
 
   getCardSize() {
@@ -469,10 +577,25 @@ class FamilyTasksCard extends HTMLElement {
     root.querySelector(".fab").style.display = onTasks ? "" : "none";
     root.querySelector(".panel").style.display = onTasks ? "none" : "";
 
+    const themeBtn = root.querySelector(".themebtn");
+    if (themeBtn) {
+      const night = this._isNight();
+      const auto = (this._prefs || {}).mode === "auto";
+      themeBtn.textContent = night ? "🌙" : "☀️";
+      themeBtn.title = auto ? "Auto — tap to override" : night ? "Dark" : "Light";
+      themeBtn.classList.toggle("auto", auto);
+    }
+
     const all = this._tasks();
     if (!onTasks) {
-      root.querySelector(".panel").innerHTML =
-        page === "score" ? this._scoreboardMarkup(all) : this._reportMarkup(all);
+      const panel = root.querySelector(".panel");
+      panel.innerHTML =
+        page === "score"
+          ? this._scoreboardMarkup(all)
+          : page === "report"
+          ? this._reportMarkup(all)
+          : this._settingsMarkup();
+      this._wirePanel(panel);
       return;
     }
 
@@ -490,13 +613,19 @@ class FamilyTasksCard extends HTMLElement {
       <style>${FamilyTasksCard.styles}</style>
       <ha-card>
         <div class="topbar">
-          <button class="back" title="Back">‹<span>Home</span></button>
+          <div class="navbtns">
+            <button class="navto" data-to="home" title="Home dashboard">🏠<span>Home</span></button>
+            <button class="navto" data-to="overview" title="Overview">☰<span>Overview</span></button>
+          </div>
           <div class="tabs">
             <button class="tab" data-page="tasks">🧸<span>Tasks</span></button>
             <button class="tab" data-page="score">⭐<span>Scoreboard</span></button>
             <button class="tab" data-page="report">📊<span>Report</span></button>
           </div>
-          <div class="topspacer"></div>
+          <div class="navbtns right">
+            <button class="navto themebtn" title="Light / dark"></button>
+            <button class="navto" data-page="settings" title="Settings">⚙️</button>
+          </div>
         </div>
         <div class="head">
           <div class="titlerow">
@@ -527,10 +656,26 @@ class FamilyTasksCard extends HTMLElement {
       this._page = b.dataset.page;
       this._render();
     });
-    root.querySelector(".back").addEventListener("click", () => {
+    root.querySelector(".topbar").addEventListener("click", (e) => {
+      const nav = e.target.closest(".navto");
+      if (!nav) return;
+      if (nav.dataset.page) {
+        this._page = nav.dataset.page;
+        this._render();
+        return;
+      }
+      if (nav.classList.contains("themebtn")) {
+        // The top-bar button is a manual override. Cycling back to auto lives
+        // in Settings, so a tap here is never ambiguous — it just flips.
+        this._savePrefs({ mode: this._isNight() ? "light" : "dark" });
+        return;
+      }
       // Navigate rather than history.back(): on a kiosk the board is often the
       // first page loaded, so there is no history to go back to.
-      const path = this._config.back_path || "/lovelace/0";
+      const path =
+        nav.dataset.to === "home"
+          ? this._config.home_path || "/home-dashboard/home"
+          : this._config.overview_path || "/lovelace/0";
       history.pushState(null, "", path);
       window.dispatchEvent(new CustomEvent("location-changed", { bubbles: true, composed: true }));
     });
@@ -780,11 +925,26 @@ class FamilyTasksCard extends HTMLElement {
   }
 
   disconnectedCallback() {
-    // Window listeners outlive the card otherwise, and a dashboard that
-    // switches views repeatedly would stack a set per visit.
+    // Window listeners and websocket subscriptions outlive the card otherwise,
+    // and a dashboard that switches views repeatedly would stack a set per visit.
     if (this._onWinMove) window.removeEventListener("mousemove", this._onWinMove);
     if (this._onWinUp) window.removeEventListener("mouseup", this._onWinUp);
+    if (this._subs) {
+      for (const unsub of this._subs) {
+        try {
+          unsub();
+        } catch (e) {
+          /* already gone */
+        }
+      }
+      this._subs = null;
+    }
     this._autoScroll(0);
+  }
+
+  connectedCallback() {
+    // Re-subscribe after the card is moved or the view is revisited.
+    if (this._hass && !this._subs) this._subscribe();
   }
 
 
@@ -1007,6 +1167,130 @@ class FamilyTasksCard extends HTMLElement {
     return known ? known.label : rule;
   }
 
+  /* ── Date range ─────────────────────────────────────────────────────────
+   * Shared by the Scoreboard and the Report so "this month" means the same
+   * thing on both. Kept as a named preset plus an optional custom pair, rather
+   * than only two date inputs: on a wall tablet nobody types dates, and "last
+   * 4 weeks" is what people actually want to ask for.
+   */
+  _ranges() {
+    const today = todayYmd();
+    const fd = this._firstDay();
+    return [
+      { v: "week", label: "This week", from: startOfWeek(today, fd), to: addDays(startOfWeek(today, fd), 6) },
+      { v: "4w", label: "Last 4 weeks", from: addDays(startOfWeek(today, fd), -21), to: addDays(startOfWeek(today, fd), 6) },
+      { v: "month", label: "This month", from: today.slice(0, 8) + "01", to: today },
+      { v: "12w", label: "Last 12 weeks", from: addDays(startOfWeek(today, fd), -77), to: addDays(startOfWeek(today, fd), 6) },
+      { v: "all", label: "All time", from: null, to: null },
+      { v: "custom", label: "Custom", from: null, to: null },
+    ];
+  }
+
+  /** The active {from, to} — nulls mean unbounded. */
+  _range() {
+    const key = this._rangeKey || "4w";
+    if (key === "custom") {
+      return { key, from: this._customFrom || null, to: this._customTo || null };
+    }
+    const r = this._ranges().find((x) => x.v === key) || this._ranges()[1];
+    return { key, from: r.from, to: r.to };
+  }
+
+  _inRange(due, r) {
+    if (!due) return false;
+    if (r.from && due < r.from) return false;
+    if (r.to && due > r.to) return false;
+    return true;
+  }
+
+  _rangeBarMarkup() {
+    const r = this._range();
+    return `
+      <div class="rangebar">
+        ${this._ranges()
+          .map(
+            (x) =>
+              `<button class="pick rng ${x.v === r.key ? "on" : ""}" data-range="${x.v}">${esc(x.label)}</button>`
+          )
+          .join("")}
+        ${r.key === "custom"
+          ? `<span class="customdates">
+               <input class="r-from" type="date" value="${esc(r.from || "")}">
+               <em>to</em>
+               <input class="r-to" type="date" value="${esc(r.to || "")}">
+             </span>`
+          : ""}
+      </div>`;
+  }
+
+  /* ── Settings ─────────────────────────────────────────────────────────── */
+
+  _settingsMarkup() {
+    const p = this._prefs || { mode: "auto", dayStart: 7, nightStart: 19 };
+    const hours = Array.from({ length: 24 }, (_, i) => i);
+    const sel = (name, val, cls) =>
+      `<select class="${cls}">${hours
+        .map((h) => `<option value="${h}" ${h === Number(val) ? "selected" : ""}>${pad(h)}:00</option>`)
+        .join("")}</select>`;
+
+    return `
+      <div class="pagehead"><h2>⚙️ Settings</h2>
+        <p>Saved to your Home Assistant account, so this follows you to your
+           phone. Everyone in the house keeps their own choice — including on
+           the shared wall tablet, where it belongs to whoever is signed in.</p></div>
+
+      <div class="chartwrap">
+        <div class="charttitle">Appearance</div>
+        <div class="pickrow modes">
+          <button class="pick mde ${p.mode === "light" ? "on" : ""}" data-mode="light">☀️ Always light</button>
+          <button class="pick mde ${p.mode === "dark" ? "on" : ""}" data-mode="dark">🌙 Always dark</button>
+          <button class="pick mde ${p.mode === "auto" ? "on" : ""}" data-mode="auto">🕰️ Follow the clock</button>
+        </div>
+        <div class="autotimes ${p.mode === "auto" ? "" : "off"}">
+          <label>Light from ${sel("dayStart", p.dayStart, "s-day")}</label>
+          <label>Dark from ${sel("nightStart", p.nightStart, "s-night")}</label>
+          <p class="hint">Right now this board is
+             <b>${this._isNight() ? "dark" : "light"}</b>.
+             A night window that runs past midnight works — set dark from 22:00
+             and light from 06:00.</p>
+        </div>
+      </div>
+
+      <div class="note quiet">
+        The ☀️/🌙 button in the top bar is a manual override — tapping it switches
+        to Always light or Always dark. Come back here to return to the clock.
+      </div>`;
+  }
+
+  /** Wire whichever panel page is showing. */
+  _wirePanel(panel) {
+    const rangebar = panel.querySelector(".rangebar");
+    if (rangebar) {
+      rangebar.addEventListener("click", (e) => {
+        const b = e.target.closest(".rng");
+        if (!b) return;
+        this._rangeKey = b.dataset.range;
+        this._render();
+      });
+      const from = panel.querySelector(".r-from");
+      const to = panel.querySelector(".r-to");
+      if (from) from.addEventListener("change", (e) => { this._customFrom = e.target.value; this._render(); });
+      if (to) to.addEventListener("change", (e) => { this._customTo = e.target.value; this._render(); });
+    }
+
+    const modes = panel.querySelector(".modes");
+    if (modes) {
+      modes.addEventListener("click", (e) => {
+        const b = e.target.closest(".mde");
+        if (b) this._savePrefs({ mode: b.dataset.mode });
+      });
+      const d = panel.querySelector(".s-day");
+      const n = panel.querySelector(".s-night");
+      if (d) d.addEventListener("change", (e) => this._savePrefs({ dayStart: Number(e.target.value) }));
+      if (n) n.addEventListener("change", (e) => this._savePrefs({ nightStart: Number(e.target.value) }));
+    }
+  }
+
   /* ── Scoreboard ─────────────────────────────────────────────────────────
    * Stars had nowhere to be seen, which made them pointless — a reward you
    * cannot look at is not a reward. Reads the helpers from tasks_rewards.yaml
@@ -1019,15 +1303,23 @@ class FamilyTasksCard extends HTMLElement {
       const s = this._hass && this._hass.states[e];
       return s ? Math.round(parseFloat(s.state) || 0) : null;
     };
+    const r = this._range();
     const rows = this._config.owners.map((o) => {
       const mine = all.filter((t) => t.owner.id === o.id && !t.parent);
+      const inR = mine.filter((t) => this._inRange(t.due, r));
       return {
         o,
+        // Stars and streaks are BALANCES, not events — they have no date and
+        // are deliberately not filtered. Showing "stars earned this week" would
+        // need a ledger the store does not keep, and inventing one from the
+        // current balance would simply be wrong.
         stars: num(`input_number.tasks_stars_${o.id}`),
         streak: num(`input_number.tasks_streak_${o.id}`),
         openToday: mine.filter((t) => !t.done && (!t.due || t.due <= today)).length,
         doneToday: mine.filter((t) => t.done && t.due === today).length,
         overdue: mine.filter((t) => !t.done && t.due && t.due < today).length,
+        rangeDone: inR.filter((t) => t.done).length,
+        rangeTotal: inR.length,
       };
     });
     const installed = rows.some((r) => r.stars !== null);
@@ -1035,7 +1327,10 @@ class FamilyTasksCard extends HTMLElement {
 
     return `
       <div class="pagehead"><h2>⭐ Scoreboard</h2>
-        <p>Stars are earned by ticking tasks and handed back if you un-tick them.</p></div>
+        <p>Stars are earned by ticking tasks and handed back if you un-tick them.
+           Star and streak totals are running balances, so they ignore the date
+           range; the task counts below them follow it.</p></div>
+      ${this._rangeBarMarkup()}
       ${!installed
         ? `<div class="note">Stars and streaks need <code>packages/tasks_rewards.yaml</code>
              installed and Home Assistant restarted. The board works fine without it —
@@ -1058,6 +1353,7 @@ class FamilyTasksCard extends HTMLElement {
                   <span class="bit">${r.openToday} left today</span>
                   <span class="bit">${r.doneToday} done today</span>
                   ${r.overdue ? `<span class="bit bad">${r.overdue} overdue</span>` : ""}
+                  <span class="bit">${r.rangeDone}/${r.rangeTotal} in range</span>
                 </div>
               </div>`;
           })
@@ -1079,11 +1375,21 @@ class FamilyTasksCard extends HTMLElement {
   _reportMarkup(all) {
     const today = todayYmd();
     const fd = this._firstDay();
-    const real = all.filter((t) => !t.parent); // routines count once
+    const rng = this._range();
+    // Routines count once, and only tasks inside the chosen range count at all.
+    const real = all.filter((t) => !t.parent && (rng.key === "all" || this._inRange(t.due, rng)));
 
-    // Six week buckets ending with the current one.
+    // Enough week buckets to span the range, capped so the chart stays legible.
+    const spanDays = rng.from
+      ? Math.max(7, daysBetween(rng.from, rng.to || todayYmd()) + 1)
+      : Math.max(7, (() => {
+          const dues = real.map((t) => t.due).filter(Boolean).sort();
+          return dues.length ? daysBetween(dues[0], todayYmd()) + 1 : 7;
+        })());
+    const nWeeks = Math.min(12, Math.max(1, Math.ceil(spanDays / 7)));
+
     const weeks = [];
-    for (let i = 5; i >= 0; i--) {
+    for (let i = nWeeks - 1; i >= 0; i--) {
       const start = addDays(startOfWeek(today, fd), -7 * i);
       const end = addDays(start, 6);
       const inWeek = real.filter((t) => t.due && t.due >= start && t.due <= end);
@@ -1131,6 +1437,7 @@ class FamilyTasksCard extends HTMLElement {
       <div class="pagehead"><h2>📊 Report</h2>
         <p>Grouped by the week each task was <em>due</em> — a to-do item records no
            completion time, so this is not the same as when it was finished.</p></div>
+      ${this._rangeBarMarkup()}
 
       <div class="statrow">
         ${stat(`${rate}%`, "completed overall")}
@@ -1140,7 +1447,7 @@ class FamilyTasksCard extends HTMLElement {
       </div>
 
       <div class="chartwrap">
-        <div class="charttitle">Last six weeks</div>
+        <div class="charttitle">By week${rng.key === "all" ? "" : " — " + (this._ranges().find((x) => x.v === rng.key) || {}).label}</div>
         <div class="chart">
           ${weeks
             .map(
@@ -1995,11 +2302,71 @@ class FamilyTasksCard extends HTMLElement {
 
 FamilyTasksCard.styles = `
 :host { --r: 22px; }
+
+/* ── Colour tokens ──
+ * The card paints its OWN background, so it must not borrow Home Assistant's
+ * text colours: under the graphite theme --primary-text-color is near-white,
+ * which on a pastel card is close to invisible. That was the real cause of the
+ * unreadable labels — every one of them came from a theme variable written for
+ * a dark background. All twelve now resolve here, and here is also where dark
+ * mode is defined, so the two can never drift apart.
+ *
+ * Contrast against the lightest background pixel (#FDFBF7):
+ *   --ink1 #2B2621 → 14.5:1   --ink2 #6B6158 → 5.9:1   (WCAG AA needs 4.5:1)
+ * and against the darkest night pixel (#171A21):
+ *   --ink1 #EDEAE5 → 14.5:1   --ink2 #A8A29B →  6.9:1
+ * Measured, not estimated: tools/check_card_contrast.mjs checks all 17 pairs
+ * (both inks on both backgrounds, plus every pastel tile ink) against AA.
+ */
+ha-card {
+  --ink1: #2B2621;
+  --ink2: #6B6158;
+  --surface: #ffffff;
+  --surface2: rgba(0,0,0,.05);
+  --hair: rgba(0,0,0,.08);
+  --barbg: rgba(253,251,247,.82);
+  --tile-a: 1;
+}
+ha-card.night {
+  --ink1: #EDEAE5;
+  --ink2: #A8A29B;
+  --surface: #212630;
+  --surface2: rgba(255,255,255,.07);
+  --hair: rgba(255,255,255,.10);
+  --barbg: rgba(23,26,33,.85);
+  /* Pastels are the whole personality of this board, so night mode keeps them
+     and dims them rather than replacing them with grey. 0.82 is where the tile
+     text (which is the pastel's own deep ink) still clears 4.5:1. */
+  --tile-a: .82;
+  color-scheme: dark;
+  background:
+    radial-gradient(ellipse 70% 55% at 8% 0%,    rgba(92,70,86,0.55), transparent 62%),
+    radial-gradient(ellipse 65% 50% at 95% 8%,   rgba(52,74,102,0.55), transparent 62%),
+    radial-gradient(ellipse 80% 50% at 50% 102%, rgba(50,86,74,0.45), transparent 62%),
+    linear-gradient(165deg, #1C202A 0%, #171A21 55%, #14171D 100%) !important;
+}
+ha-card.night .task,
+ha-card.night .scorecard { filter: saturate(.85) brightness(.92); opacity: var(--tile-a); }
+ha-card.night .stat,
+ha-card.night .chartwrap,
+ha-card.night .sheet { background: var(--surface); color: var(--ink1); }
+ha-card.night .fld input,
+ha-card.night .fld select { background: #2B313D; color: var(--ink1); border-color: rgba(255,255,255,.14); }
+ha-card.night .pick { background: rgba(255,255,255,.08); color: var(--ink1); }
+ha-card.night .pick.on { background: #2B313D; }
+ha-card.night .btn.ghost { background: rgba(255,255,255,.10); color: var(--ink1); }
+ha-card.night .note.quiet { background: rgba(255,255,255,.05); color: var(--ink2); }
+ha-card.night .bar.open { background: #4A515C; }
+ha-card.night .sw.open { background: #4A515C; }
+ha-card.night .sub { background: rgba(0,0,0,.22); }
+ha-card.night .tag { background: rgba(255,255,255,.55); }
+
 ha-card {
   position: relative;
   overflow: hidden;
   padding: 0 14px 18px;
   border-radius: var(--r);
+  color: var(--ink1);
   /* A soft pastel wash rather than the dark dashboard theme. The colour has to
      live HERE, on the card, not on the view's #root: card-mod on a dashboard's
      root card does not reliably apply (verified — zero style tags injected),
@@ -2009,7 +2376,7 @@ ha-card {
     radial-gradient(ellipse 65% 50% at 95% 8%,   rgba(217,236,251,0.85), transparent 62%),
     radial-gradient(ellipse 80% 50% at 50% 102%, rgba(216,245,227,0.75), transparent 62%),
     linear-gradient(165deg, #FDFBF7 0%, #FBF6EF 55%, #F7F2EA 100%);
-  color: #3A342E;
+  color: var(--ink1);
   font-family: var(--paper-font-body1_-_font-family, system-ui, sans-serif);
   /* Panel view: fill the screen so the pastel reaches every edge. */
   min-height: var(--ft-min-height, 100vh);
@@ -2024,22 +2391,22 @@ ha-card {
   position: sticky; top: 0; z-index: 8;
   display: flex; align-items: center; gap: 10px;
   margin: 0 -14px 10px; padding: 10px 14px;
-  background: rgba(253,251,247,.82);
+  background: var(--barbg);
   backdrop-filter: blur(10px);
-  border-bottom: 1px solid rgba(0,0,0,.06);
+  border-bottom: 1px solid var(--hair);
 }
-.back, .tab {
+.back, .tab, .navto {
   border: 0; cursor: pointer; font-family: inherit;
   display: inline-flex; align-items: center; gap: 6px;
   border-radius: 999px; padding: 9px 15px;
-  font-size: 15px; font-weight: 700; color: #6B6158;
-  background: rgba(0,0,0,.05);
+  font-size: 15px; font-weight: 700; color: var(--ink2);
+  background: var(--surface2);
 }
 .back { font-size: 19px; }
 .back span { font-size: 14px; }
-.back:hover, .tab:hover { background: rgba(0,0,0,.09); }
+.back:hover, .tab:hover, .navto:hover { filter: brightness(.94); }
 .tabs { display: flex; gap: 6px; margin: 0 auto; }
-.tab.on { background: #fff; color: #2E2A26; box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+.tab.on { background: var(--surface); color: var(--ink1); box-shadow: 0 2px 8px rgba(0,0,0,.12); }
 .topspacer { width: 76px; }
 @media (max-width: 620px) {
   .tab span { display: none; }         /* icons only when it gets tight */
@@ -2050,7 +2417,7 @@ ha-card {
 /* ── Scoreboard & report shell ── */
 .panel { padding-top: 4px; }
 .pagehead h2 { margin: 6px 0 2px; font-size: 24px; font-weight: 800; letter-spacing: -.3px; }
-.pagehead p { margin: 0 0 16px; font-size: 13.5px; color: #857B72; line-height: 1.5; }
+.pagehead p { margin: 0 0 16px; font-size: 13.5px; color: var(--ink2); line-height: 1.5; }
 .note {
   background: rgba(255,244,204,.75); border-radius: 14px;
   padding: 12px 14px; font-size: 13px; line-height: 1.5; color: #6B5A22;
@@ -2077,14 +2444,14 @@ ha-card {
 .bit.bad { background: #E4572E; color: #fff; }
 
 .statrow { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); margin-bottom: 18px; }
-.stat { background: #fff; border-radius: 18px; padding: 14px; text-align: center; box-shadow: 0 1px 4px rgba(0,0,0,.07); }
-.stat b { display: block; font-size: 30px; font-weight: 900; letter-spacing: -1px; color: #2E2A26; }
-.stat span { font-size: 12px; font-weight: 700; color: #857B72; }
+.stat { background: var(--surface); border-radius: 18px; padding: 14px; text-align: center; box-shadow: 0 1px 4px rgba(0,0,0,.07); }
+.stat b { display: block; font-size: 30px; font-weight: 900; letter-spacing: -1px; color: var(--ink1); }
+.stat span { font-size: 12px; font-weight: 700; color: var(--ink2); }
 .stat.bad b { color: #C4441F; }
 .stat.good b { color: #2F7A57; }
 
-.chartwrap { background: #fff; border-radius: 20px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.07); }
-.charttitle { font-size: 13px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; color: #857B72; margin-bottom: 12px; }
+.chartwrap { background: var(--surface); border-radius: 20px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.07); }
+.charttitle { font-size: 13px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; color: var(--ink2); margin-bottom: 12px; }
 .chart { display: flex; align-items: flex-end; gap: 8px; height: 170px; }
 .col { flex: 1 1 0; display: flex; flex-direction: column; align-items: center; height: 100%; }
 .bars { flex: 1 1 auto; width: 100%; max-width: 46px; display: flex; flex-direction: column-reverse; justify-content: flex-start; }
@@ -2092,19 +2459,52 @@ ha-card {
 .bar.done { background: #7FD3A6; }
 .bar.open { background: #D9DCE1; }
 .bar.late { background: #E4572E; }
-.col.now .collabel { color: #2E2A26; font-weight: 900; }
-.collabel { font-size: 11.5px; font-weight: 700; color: #9A9089; margin-top: 6px; }
-.coltotal { font-size: 12px; font-weight: 800; color: #6B6158; }
-.legend { display: flex; gap: 14px; margin-top: 12px; font-size: 12px; font-weight: 700; color: #857B72; }
+.col.now .collabel { color: var(--ink1); font-weight: 900; }
+.collabel { font-size: 11.5px; font-weight: 700; color: var(--ink2); margin-top: 6px; }
+.coltotal { font-size: 12px; font-weight: 800; color: var(--ink2); }
+.legend { display: flex; gap: 14px; margin-top: 12px; font-size: 12px; font-weight: 700; color: var(--ink2); }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }
 .sw { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
 .sw.done { background: #7FD3A6; } .sw.open { background: #D9DCE1; } .sw.late { background: #E4572E; }
 
 .ptable { width: 100%; border-collapse: collapse; font-size: 14px; }
-.ptable th { text-align: left; font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: #9A9089; padding-bottom: 6px; }
-.ptable td { padding: 9px 0; border-top: 1px solid rgba(0,0,0,.06); font-weight: 700; color: #4A443E; }
+.ptable th { text-align: left; font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink2); padding-bottom: 6px; }
+.ptable td { padding: 9px 0; border-top: 1px solid var(--hair); font-weight: 700; color: var(--ink1); }
 .ptable td:first-child { display: flex; align-items: center; gap: 7px; }
 .ptable td.bad { color: #C4441F; }
+ha-card.night .ptable td.bad, ha-card.night .stat.bad b { color: #FF8A66; }
+ha-card.night .stat.good b { color: #7FD3A6; }
+
+/* ── Top-bar nav & theme button ── */
+.navbtns { display: flex; gap: 6px; }
+.navto { font-size: 16px; }
+.navto span { font-size: 14px; }
+.themebtn.auto { box-shadow: inset 0 0 0 2px rgba(127,211,166,.75); }
+@media (max-width: 780px) { .navto span { display: none; } }
+
+/* ── Range bar ── */
+.rangebar {
+  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  margin-bottom: 16px;
+}
+.pick.rng { padding: 7px 13px; font-size: 13.5px; }
+.customdates { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.customdates em { font-style: normal; font-size: 13px; color: var(--ink2); }
+.customdates input {
+  border: 2px solid var(--hair); border-radius: 12px; padding: 7px 10px;
+  font-family: inherit; font-size: 13.5px; background: var(--surface); color: var(--ink1);
+}
+
+/* ── Settings ── */
+.autotimes { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+.autotimes.off { opacity: .4; pointer-events: none; }
+.autotimes label { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 700; color: var(--ink1); }
+.autotimes select {
+  border: 2px solid var(--hair); border-radius: 12px; padding: 8px 10px;
+  font-family: inherit; font-size: 14px; background: var(--surface); color: var(--ink1);
+}
+.autotimes .hint { flex: 1 0 100%; margin: 4px 0 0; font-size: 13px; line-height: 1.5; color: var(--ink2); }
+.pick.mde { padding: 10px 15px; }
 
 /* ── Header ── */
 .head { display: flex; flex-direction: column; gap: 10px; }
@@ -2112,26 +2512,26 @@ ha-card {
 .title {
   flex: 1 1 auto; min-width: 0;
   font-size: 26px; font-weight: 800; letter-spacing: -0.4px;
-  color: var(--primary-text-color, #333);
+  color: var(--ink1);
 }
 .views { display: flex; background: rgba(0,0,0,.05); border-radius: 999px; padding: 3px; }
 .viewbtn {
   border: 0; background: transparent; cursor: pointer;
   padding: 7px 16px; border-radius: 999px;
-  font-size: 15px; font-weight: 700; color: var(--secondary-text-color, #777);
+  font-size: 15px; font-weight: 700; color: var(--ink2);
 }
-.viewbtn.on { background: #fff; color: var(--primary-text-color, #333); box-shadow: 0 1px 4px rgba(0,0,0,.12); }
+.viewbtn.on { background: #fff; color: var(--ink1); box-shadow: 0 1px 4px rgba(0,0,0,.12); }
 
 .navrow { display: flex; align-items: center; gap: 8px; }
 .nav {
   border: 0; cursor: pointer; background: rgba(0,0,0,.05);
   width: 38px; height: 38px; border-radius: 50%;
-  font-size: 22px; line-height: 1; color: var(--primary-text-color, #444);
+  font-size: 22px; line-height: 1; color: var(--ink1);
 }
 .nav.today { width: auto; padding: 0 16px; border-radius: 999px; font-size: 14px; font-weight: 700; }
 .range {
   flex: 1 1 auto; text-align: center; min-width: 0;
-  font-size: 16px; font-weight: 700; color: var(--secondary-text-color, #666);
+  font-size: 16px; font-weight: 700; color: var(--ink2);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
@@ -2165,17 +2565,17 @@ ha-card {
 .day.istoday { background: rgba(255,214,120,.20); box-shadow: inset 0 0 0 2px rgba(245,210,91,.55); }
 .day.alldone { background: rgba(127,211,166,.18); box-shadow: inset 0 0 0 2px rgba(127,211,166,.5); }
 .dayhead { display: flex; align-items: baseline; gap: 8px; }
-.dayname { font-size: 17px; font-weight: 800; color: var(--primary-text-color, #333); }
-.daycount { margin-left: auto; font-size: 13px; font-weight: 700; color: var(--secondary-text-color, #888); }
+.dayname { font-size: 17px; font-weight: 800; color: var(--ink1); }
+.daycount { margin-left: auto; font-size: 13px; font-weight: 700; color: var(--ink2); }
 .tasks { display: flex; flex-direction: column; gap: 9px; }
-.empty { padding: 14px 4px; font-size: 14px; color: var(--secondary-text-color, #999); text-align: center; }
+.empty { padding: 14px 4px; font-size: 14px; color: var(--ink2); text-align: center; }
 
 .dayadd {
   border: 2px dashed rgba(0,0,0,.14); background: transparent; cursor: pointer;
   border-radius: 14px; padding: 9px; font-size: 14px; font-weight: 700;
-  color: var(--secondary-text-color, #999);
+  color: var(--ink2);
 }
-.dayadd:hover { border-color: rgba(0,0,0,.3); color: var(--primary-text-color, #555); }
+.dayadd:hover { border-color: rgba(0,0,0,.3); color: var(--ink1); }
 
 /* ── Task tile ── */
 .task {
@@ -2236,7 +2636,7 @@ ha-card {
   display: flex; align-items: center; gap: 7px;
   padding: 2px 2px 0; font-size: 13px; font-weight: 800;
   letter-spacing: .06em; text-transform: uppercase;
-  color: var(--secondary-text-color, #999);
+  color: var(--ink2);
 }
 .bandicon { font-size: 15px; }
 .bandnow {
@@ -2244,7 +2644,7 @@ ha-card {
   padding: 1px 7px; font-size: 10.5px; letter-spacing: .04em;
 }
 .bandcount { margin-left: auto; font-weight: 800; }
-.band.nowband .bandhead { color: var(--primary-text-color, #444); }
+.band.nowband .bandhead { color: var(--ink1); }
 
 /* ── Routine subtasks ── */
 .subs {
@@ -2353,21 +2753,21 @@ button.tag.claim:hover { filter: brightness(1.15); }
 }
 @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
 .sheet {
-  background: #FCFAF7; border-radius: 26px; padding: 20px;
+  background: var(--surface); border-radius: 26px; padding: 20px;
   width: min(520px, 100%); max-height: 88vh; overflow: auto;
   box-shadow: 0 20px 60px rgba(0,0,0,.3);
   display: flex; flex-direction: column; gap: 14px;
   animation: rise .25s cubic-bezier(.34,1.56,.64,1);
-  font-family: system-ui, sans-serif; color: #333;
+  font-family: system-ui, sans-serif; color: var(--ink1);
 }
 @keyframes rise { from { transform: translateY(24px) scale(.97); opacity: 0; } to { transform: none; opacity: 1; } }
 .sheettitle { font-size: 22px; font-weight: 800; }
 .fld { display: flex; flex-direction: column; gap: 6px; }
-.fld > span { font-size: 13px; font-weight: 800; text-transform: uppercase; letter-spacing: .6px; color: #8A8078; }
+.fld > span { font-size: 13px; font-weight: 800; text-transform: uppercase; letter-spacing: .6px; color: var(--ink2); }
 .fld em { font-style: normal; font-weight: 600; text-transform: none; letter-spacing: 0; }
 .fld input {
   border: 2px solid rgba(0,0,0,.10); border-radius: 14px;
-  padding: 12px 14px; font-size: 16px; font-family: inherit; background: #fff; color: #333;
+  padding: 12px 14px; font-size: 16px; font-family: inherit; background: var(--surface); color: var(--ink1);
 }
 .fld input:focus { outline: none; border-color: #7FD3A6; }
 .pickrow { display: flex; gap: 7px; flex-wrap: wrap; }
@@ -2394,7 +2794,7 @@ button.tag.claim:hover { filter: brightness(1.15); }
 .chip-step {
   display: inline-flex; align-items: center; gap: 7px;
   background: rgba(0,0,0,.05); border-radius: 999px; padding: 7px 8px 7px 13px;
-  font-size: 14px; font-weight: 700; color: #444; max-width: 100%;
+  font-size: 14px; font-weight: 700; color: var(--ink1); max-width: 100%;
   overflow-wrap: anywhere;
 }
 .chip-step.new { background: #D8F5E3; color: #256B49; }
@@ -2405,7 +2805,7 @@ button.tag.claim:hover { filter: brightness(1.15); }
   border-radius: 50%; background: rgba(0,0,0,.10);
 }
 .chip-step b:hover { background: #E4572E; color: #fff; }
-.stepnone { font-size: 13px; color: #9A9089; }
+.stepnone { font-size: 13px; color: var(--ink2); }
 .sheetbtns { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 4px; }
 .sheetbtns .right { display: flex; gap: 10px; margin-left: auto; }
 .btn {
@@ -2413,9 +2813,9 @@ button.tag.claim:hover { filter: brightness(1.15); }
   font-size: 15px; font-weight: 800; font-family: inherit;
 }
 .btn.primary { background: #7FD3A6; color: #17402F; }
-.btn.ghost { background: rgba(0,0,0,.06); color: #555; }
+.btn.ghost { background: var(--surface2); color: var(--ink1); }
 .btn.danger { background: #FFE1E6; color: #9B3B52; }
-.btn.linky { background: transparent; color: #8A8078; text-decoration: underline; padding: 4px; font-weight: 600; font-size: 13px; }
+.btn.linky { background: transparent; color: var(--ink2); text-decoration: underline; padding: 4px; font-weight: 600; font-size: 13px; }
 .btn:disabled { opacity: .5; cursor: default; }
 
 /* ── Delete confirmation ──
@@ -2424,7 +2824,7 @@ button.tag.claim:hover { filter: brightness(1.15); }
 .modal.confirm .sheet.small { width: min(400px, 100%); text-align: center; align-items: stretch; }
 .confirmicon { font-size: 46px; line-height: 1; }
 .confirmicon ha-icon { --mdc-icon-size: 46px; }
-.confirmnote { font-size: 14px; color: #8A8078; line-height: 1.45; }
+.confirmnote { font-size: 14px; color: var(--ink2); line-height: 1.45; }
 .confirmbtns { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
 .btn.wide { padding: 15px 20px; font-size: 16px; }
 .confirmbtns .btn.danger { font-size: 14px; padding: 10px 16px; }
