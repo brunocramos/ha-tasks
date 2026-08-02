@@ -25,7 +25,7 @@
  *    previous day west of Greenwich, which is exactly where this house is.
  */
 
-const CARD_VERSION = "1.2.0";
+const CARD_VERSION = "1.3.0";
 
 /* ── Pastel palette ────────────────────────────────────────────────────────
  * Chosen to stay legible on the wall iPad at reduced brightness: the tile
@@ -245,6 +245,7 @@ class FamilyTasksCard extends HTMLElement {
     this._busy = new Set();    // uids mid-animation, so a refetch cannot flicker them back
     this._celebrated = new Set();
     this._seenOpen = new Set(); // scopes actually observed with open work
+    this._page = "tasks";       // tasks | score | report
     this._fetchToken = 0;
   }
 
@@ -457,7 +458,24 @@ class FamilyTasksCard extends HTMLElement {
     if (!this._config) return;
     if (!this.shadowRoot.querySelector("ha-card")) this._scaffold();
 
+    const root = this.shadowRoot;
+    const page = this._page || "tasks";
+    root.querySelectorAll(".tab").forEach((b) => b.classList.toggle("on", b.dataset.page === page));
+    // The board's own chrome belongs to the board; the other pages get the
+    // whole area, so hide rather than reflow.
+    const onTasks = page === "tasks";
+    root.querySelector(".head").style.display = onTasks ? "" : "none";
+    root.querySelector(".board").style.display = onTasks ? "" : "none";
+    root.querySelector(".fab").style.display = onTasks ? "" : "none";
+    root.querySelector(".panel").style.display = onTasks ? "none" : "";
+
     const all = this._tasks();
+    if (!onTasks) {
+      root.querySelector(".panel").innerHTML =
+        page === "score" ? this._scoreboardMarkup(all) : this._reportMarkup(all);
+      return;
+    }
+
     const days =
       this._view === "week"
         ? Array.from({ length: 7 }, (_, i) => addDays(startOfWeek(this._anchor, this._firstDay()), i))
@@ -471,6 +489,15 @@ class FamilyTasksCard extends HTMLElement {
     this.shadowRoot.innerHTML = `
       <style>${FamilyTasksCard.styles}</style>
       <ha-card>
+        <div class="topbar">
+          <button class="back" title="Back">‹<span>Home</span></button>
+          <div class="tabs">
+            <button class="tab" data-page="tasks">🧸<span>Tasks</span></button>
+            <button class="tab" data-page="score">⭐<span>Scoreboard</span></button>
+            <button class="tab" data-page="report">📊<span>Report</span></button>
+          </div>
+          <div class="topspacer"></div>
+        </div>
         <div class="head">
           <div class="titlerow">
             <div class="title"></div>
@@ -488,11 +515,25 @@ class FamilyTasksCard extends HTMLElement {
           <div class="people"></div>
         </div>
         <div class="board"></div>
+        <div class="panel"></div>
         <button class="fab" title="Add a task">＋</button>
         <div class="sparkles"></div>
       </ha-card>
     `;
     const root = this.shadowRoot;
+    root.querySelector(".tabs").addEventListener("click", (e) => {
+      const b = e.target.closest(".tab");
+      if (!b) return;
+      this._page = b.dataset.page;
+      this._render();
+    });
+    root.querySelector(".back").addEventListener("click", () => {
+      // Navigate rather than history.back(): on a kiosk the board is often the
+      // first page loaded, so there is no history to go back to.
+      const path = this._config.back_path || "/lovelace/0";
+      history.pushState(null, "", path);
+      window.dispatchEvent(new CustomEvent("location-changed", { bubbles: true, composed: true }));
+    });
     root.querySelector(".views").addEventListener("click", (e) => {
       const b = e.target.closest(".viewbtn");
       if (!b) return;
@@ -557,62 +598,195 @@ class FamilyTasksCard extends HTMLElement {
   }
 
   /**
-   * Drag to reschedule (drop on another day) and to reorder (drop on a task).
+   * Drag to reschedule and reorder — working on iPad, iPhone and desktop.
    *
-   * HTML5 drag-and-drop, not pointer events, deliberately: it gives keyboard
-   * and assistive-tech users the platform's own affordances for free, and it
-   * does not fight the scroll container the way a hand-rolled touch drag does.
-   * The trade is that iOS Safari does not fire it from a plain touch — so this
-   * is a mouse/trackpad and desktop feature, and every action it performs is
-   * also reachable from the edit sheet. The board is never drag-only.
+   * WHY NOT HTML5 DRAG-AND-DROP: iOS Safari never fires it from a plain touch,
+   * which made the whole feature invisible on the surface this board actually
+   * lives on. It is gone; this is the only drag path, so behaviour is identical
+   * everywhere rather than "desktop gets the good one".
+   *
+   * THE ONE TRICK THAT MAKES TOUCH WORK — press and hold first.
+   * A browser decides "this gesture is a scroll" on the first move, and once it
+   * has started scrolling, `preventDefault()` on touchmove is ignored. So we
+   * wait: LONG_PRESS ms with the finger essentially still. During that time
+   * nothing has moved, so the browser has not committed to a scroll, and from
+   * the moment the press promotes to a drag every touchmove is cancelled. Move
+   * before the timer and it was a scroll all along — we cancel and never
+   * interfere. This is exactly the Trello / SortableJS behaviour, and it is why
+   * `touch-action: none` is NOT set on the tiles: doing that would kill
+   * scrolling the board with a finger that happens to start on a task, which on
+   * a full screen of tasks means killing scrolling entirely.
+   *
+   * The listener must be non-passive (`{passive: false}`) or preventDefault is
+   * a no-op and the page scrolls out from under the drag.
    */
   _wireDrag(board) {
-    board.addEventListener("dragstart", (e) => {
-      const task = e.target.closest(".task");
-      if (!task) return;
-      this._dragUid = task.dataset.uid;
-      task.classList.add("dragging");
-      e.dataTransfer.effectAllowed = "move";
-      // Firefox refuses to start a drag without payload.
-      e.dataTransfer.setData("text/plain", task.dataset.uid);
-    });
+    const LONG_PRESS = 200; // ms of stillness that turns a press into a drag
+    const SLOP = 12;        // px of movement before then = it was a scroll
 
-    board.addEventListener("dragend", () => {
-      board.querySelectorAll(".dragging, .dropinto, .dropday")
-        .forEach((el) => el.classList.remove("dragging", "dropinto", "dropday"));
-      this._dragUid = null;
-    });
+    const press = { timer: null, x: 0, y: 0, uid: null, el: null };
+    this._drag = null;
 
-    board.addEventListener("dragover", (e) => {
-      if (!this._dragUid) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = "move";
+    const clearPress = () => {
+      if (press.timer) clearTimeout(press.timer);
+      press.timer = null;
+      press.uid = null;
+      press.el = null;
+    };
+
+    const begin = (pt, el) => {
+      const r = el.getBoundingClientRect();
+      const ghost = el.cloneNode(true);
+      ghost.classList.add("ghost");
+      ghost.style.width = `${r.width}px`;
+      ghost.style.left = `${r.left}px`;
+      ghost.style.top = `${r.top}px`;
+      this.shadowRoot.querySelector(".sparkles").appendChild(ghost);
+      el.classList.add("dragging");
+      this._drag = {
+        uid: press.uid,
+        el,
+        ghost,
+        dx: pt.clientX - r.left,
+        dy: pt.clientY - r.top,
+        moved: false,
+      };
+      // A short buzz is the only "you picked it up" signal a finger gets.
+      if (navigator.vibrate) navigator.vibrate(15);
+    };
+
+    const moveTo = (pt) => {
+      const d = this._drag;
+      if (!d) return;
+      d.ghost.style.left = `${pt.clientX - d.dx}px`;
+      d.ghost.style.top = `${pt.clientY - d.dy}px`;
+
+      // The ghost sits under the finger, so it must not be hit-testable or it
+      // would always be its own drop target.
+      const under = this.shadowRoot.elementFromPoint(pt.clientX, pt.clientY);
+      const overTask = under && under.closest ? under.closest(".task:not(.ghost)") : null;
+      const overDay = under && under.closest ? under.closest(".day") : null;
+
       board.querySelectorAll(".dropinto, .dropday")
         .forEach((el) => el.classList.remove("dropinto", "dropday"));
-      const over = e.target.closest(".task");
-      const day = e.target.closest(".day");
-      if (over && over.dataset.uid !== this._dragUid) over.classList.add("dropinto");
-      else if (day) day.classList.add("dropday");
-    });
+      if (overTask && overTask.dataset.uid !== d.uid) overTask.classList.add("dropinto");
+      else if (overDay) overDay.classList.add("dropday");
+      d.overTask = overTask && overTask.dataset.uid !== d.uid ? overTask : null;
+      d.overDay = overDay;
 
-    board.addEventListener("drop", async (e) => {
-      if (!this._dragUid) return;
-      e.preventDefault();
-      const uid = this._dragUid;
-      this._dragUid = null;
+      // Auto-scroll near the edges: in week view on a phone the target day is
+      // usually off-screen, and a drag you cannot complete is worse than none.
+      const M = 70;
+      if (pt.clientY < M) this._autoScroll(-1);
+      else if (pt.clientY > window.innerHeight - M) this._autoScroll(1);
+      else this._autoScroll(0);
+    };
+
+    const finish = async () => {
+      const d = this._drag;
+      this._drag = null;
+      this._autoScroll(0);
+      if (!d) return;
+      d.ghost.remove();
+      d.el.classList.remove("dragging");
+      board.querySelectorAll(".dropinto, .dropday")
+        .forEach((el) => el.classList.remove("dropinto", "dropday"));
+      // Suppress the click the browser synthesises at the end of the gesture,
+      // which would otherwise open the edit sheet on every drop.
       this._justDragged = true;
-      const over = e.target.closest(".task");
-      const dayEl = e.target.closest(".day");
-      board.querySelectorAll(".dragging, .dropinto, .dropday")
-        .forEach((el) => el.classList.remove("dragging", "dropinto", "dropday"));
+      setTimeout(() => (this._justDragged = false), 350);
 
-      if (over && over.dataset.uid !== uid) {
-        await this._reorder(uid, over.dataset.uid, over.dataset.day);
-      } else if (dayEl) {
-        await this._reschedule(uid, dayEl.dataset.day);
+      if (d.overTask) {
+        await this._reorder(d.uid, d.overTask.dataset.uid, d.overTask.dataset.day);
+      } else if (d.overDay) {
+        await this._reschedule(d.uid, d.overDay.dataset.day);
       }
+    };
+
+    const down = (pt, target) => {
+      // Steps are not draggable — reordering inside a routine is a different
+      // gesture from moving the routine, and conflating them loses tasks.
+      const el = target.closest && target.closest(".task");
+      if (!el || target.closest(".check") || target.closest(".claim") || target.closest(".sub")) {
+        return;
+      }
+      press.x = pt.clientX;
+      press.y = pt.clientY;
+      press.uid = el.dataset.uid;
+      press.el = el;
+      el.classList.add("pressing");
+      press.timer = setTimeout(() => {
+        press.timer = null;
+        el.classList.remove("pressing");
+        begin(pt, el);
+      }, LONG_PRESS);
+    };
+
+    const move = (pt, ev) => {
+      if (this._drag) {
+        // Committed to a drag: stop the page moving with it.
+        if (ev.cancelable) ev.preventDefault();
+        moveTo(pt);
+        return;
+      }
+      if (!press.timer) return;
+      if (Math.abs(pt.clientX - press.x) > SLOP || Math.abs(pt.clientY - press.y) > SLOP) {
+        if (press.el) press.el.classList.remove("pressing");
+        clearPress(); // it was a scroll
+      }
+    };
+
+    const up = () => {
+      if (press.el) press.el.classList.remove("pressing");
+      clearPress();
+      if (this._drag) finish();
+    };
+
+    /* Touch. touchmove MUST be non-passive — see the comment above. */
+    board.addEventListener("touchstart", (e) => {
+      if (e.touches.length !== 1) return; // two fingers is a pinch or a scroll
+      down(e.touches[0], e.target);
+    }, { passive: true });
+    board.addEventListener("touchmove", (e) => move(e.touches[0], e), { passive: false });
+    board.addEventListener("touchend", up, { passive: true });
+    board.addEventListener("touchcancel", up, { passive: true });
+
+    /* Mouse. Same core, same long press, so the two behave identically. */
+    board.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      down(e, e.target);
     });
+    this._onWinMove = (e) => move(e, e);
+    this._onWinUp = () => up();
+    window.addEventListener("mousemove", this._onWinMove);
+    window.addEventListener("mouseup", this._onWinUp);
   }
+
+  /** Edge auto-scroll while dragging. dir: -1 up, 1 down, 0 stop. */
+  _autoScroll(dir) {
+    if (dir === 0) {
+      if (this._scrollTimer) clearInterval(this._scrollTimer);
+      this._scrollTimer = null;
+      return;
+    }
+    if (this._scrollTimer) return;
+    this._scrollTimer = setInterval(() => {
+      // The scroller is HA's view container, not the window, in panel mode —
+      // scrolling both is harmless and covers either layout.
+      const el = this.closest("hui-view") || document.scrollingElement;
+      if (el && el.scrollBy) el.scrollBy(0, dir * 14);
+      window.scrollBy(0, dir * 14);
+    }, 16);
+  }
+
+  disconnectedCallback() {
+    // Window listeners outlive the card otherwise, and a dashboard that
+    // switches views repeatedly would stack a set per visit.
+    if (this._onWinMove) window.removeEventListener("mousemove", this._onWinMove);
+    if (this._onWinUp) window.removeEventListener("mouseup", this._onWinUp);
+    this._autoScroll(0);
+  }
+
 
   _renderHeader(all, days) {
     const root = this.shadowRoot;
@@ -783,7 +957,7 @@ class FamilyTasksCard extends HTMLElement {
 
     return `
       <article class="task ${t.done ? "done" : ""} ${lateBy ? "late" : ""} ${this._busy.has(t.uid) ? "busy" : ""}"
-               data-uid="${esc(t.uid)}" data-day="${esc(day)}" draggable="true"
+               data-uid="${esc(t.uid)}" data-day="${esc(day)}"
                style="--bg:${p.bg};--ink:${p.ink};--dot:${p.dot}">
         <button class="check" aria-label="${t.done ? "Mark not done" : "Mark done"}">
           <span class="tick">✓</span>
@@ -831,6 +1005,188 @@ class FamilyTasksCard extends HTMLElement {
   _repeatLabel(rule) {
     const known = REPEAT_CHOICES.find((c) => c.v === rule);
     return known ? known.label : rule;
+  }
+
+  /* ── Scoreboard ─────────────────────────────────────────────────────────
+   * Stars had nowhere to be seen, which made them pointless — a reward you
+   * cannot look at is not a reward. Reads the helpers from tasks_rewards.yaml
+   * and degrades to a plain "not installed" note rather than showing zeros
+   * that look like a child has earned nothing.
+   */
+  _scoreboardMarkup(all) {
+    const today = todayYmd();
+    const num = (e) => {
+      const s = this._hass && this._hass.states[e];
+      return s ? Math.round(parseFloat(s.state) || 0) : null;
+    };
+    const rows = this._config.owners.map((o) => {
+      const mine = all.filter((t) => t.owner.id === o.id && !t.parent);
+      return {
+        o,
+        stars: num(`input_number.tasks_stars_${o.id}`),
+        streak: num(`input_number.tasks_streak_${o.id}`),
+        openToday: mine.filter((t) => !t.done && (!t.due || t.due <= today)).length,
+        doneToday: mine.filter((t) => t.done && t.due === today).length,
+        overdue: mine.filter((t) => !t.done && t.due && t.due < today).length,
+      };
+    });
+    const installed = rows.some((r) => r.stars !== null);
+    const best = Math.max(0, ...rows.map((r) => r.stars || 0));
+
+    return `
+      <div class="pagehead"><h2>⭐ Scoreboard</h2>
+        <p>Stars are earned by ticking tasks and handed back if you un-tick them.</p></div>
+      ${!installed
+        ? `<div class="note">Stars and streaks need <code>packages/tasks_rewards.yaml</code>
+             installed and Home Assistant restarted. The board works fine without it —
+             tasks just do not score.</div>`
+        : ""}
+      <div class="scoregrid">
+        ${rows
+          .map((r) => {
+            const p = PALETTE[r.o.color] || PALETTE[DEFAULT_COLOR];
+            const lead = installed && r.stars === best && best > 0;
+            return `
+              <div class="scorecard ${lead ? "lead" : ""}"
+                   style="--bg:${p.bg};--ink:${p.ink};--dot:${p.dot}">
+                ${lead ? `<div class="crown">👑</div>` : ""}
+                <div class="scoreava">${iconMarkup(r.o.avatar || "🙂")}</div>
+                <div class="scorename">${esc(r.o.name || r.o.id)}</div>
+                <div class="scorestars">${r.stars === null ? "–" : r.stars}<span>⭐</span></div>
+                <div class="scorebits">
+                  <span class="bit">🔥 ${r.streak === null ? "–" : r.streak} day${r.streak === 1 ? "" : "s"}</span>
+                  <span class="bit">${r.openToday} left today</span>
+                  <span class="bit">${r.doneToday} done today</span>
+                  ${r.overdue ? `<span class="bit bad">${r.overdue} overdue</span>` : ""}
+                </div>
+              </div>`;
+          })
+          .join("")}
+      </div>`;
+  }
+
+  /* ── Report ─────────────────────────────────────────────────────────────
+   * Everything here is derived from the to-do items themselves, so it needs no
+   * extra storage and no recorder queries.
+   *
+   * THE HONEST LIMITATION, stated in the UI too: a to-do item records no
+   * COMPLETION time, only a due date. So "done" is grouped by the week a task
+   * was DUE, not the week it was finished. For a board where things are meant
+   * to be done on their day that is the useful reading anyway, but it is not
+   * the same measurement, and a chart that quietly pretended otherwise would be
+   * worse than one that says so.
+   */
+  _reportMarkup(all) {
+    const today = todayYmd();
+    const fd = this._firstDay();
+    const real = all.filter((t) => !t.parent); // routines count once
+
+    // Six week buckets ending with the current one.
+    const weeks = [];
+    for (let i = 5; i >= 0; i--) {
+      const start = addDays(startOfWeek(today, fd), -7 * i);
+      const end = addDays(start, 6);
+      const inWeek = real.filter((t) => t.due && t.due >= start && t.due <= end);
+      weeks.push({
+        start,
+        end,
+        label: `${parseYmd(start).getDate()}/${parseYmd(start).getMonth() + 1}`,
+        total: inWeek.length,
+        done: inWeek.filter((t) => t.done).length,
+        open: inWeek.filter((t) => !t.done).length,
+        late: inWeek.filter((t) => !t.done && t.due < today).length,
+        current: start <= today && today <= end,
+      });
+    }
+    const peak = Math.max(1, ...weeks.map((w) => w.total));
+
+    const scored = real.filter((t) => t.due);
+    const done = scored.filter((t) => t.done).length;
+    const overdue = real.filter((t) => !t.done && t.due && t.due < today);
+    const rate = scored.length ? Math.round((done / scored.length) * 100) : 0;
+    const worst = overdue.reduce((m, t) => Math.max(m, daysBetween(t.due, today)), 0);
+
+    // Which weekday carries the load — useful for spotting the day nobody can
+    // realistically finish, which is usually why things slip.
+    const byDow = [0, 0, 0, 0, 0, 0, 0];
+    for (const t of scored) byDow[weekdayOf(t.due)]++;
+    const busiest = byDow.indexOf(Math.max(...byDow));
+
+    const perPerson = this._config.owners.map((o) => {
+      const mine = real.filter((t) => t.owner.id === o.id && t.due);
+      const md = mine.filter((t) => t.done).length;
+      return {
+        o,
+        total: mine.length,
+        done: md,
+        late: mine.filter((t) => !t.done && t.due < today).length,
+        rate: mine.length ? Math.round((md / mine.length) * 100) : null,
+      };
+    });
+
+    const stat = (v, label, tone = "") =>
+      `<div class="stat ${tone}"><b>${v}</b><span>${label}</span></div>`;
+
+    return `
+      <div class="pagehead"><h2>📊 Report</h2>
+        <p>Grouped by the week each task was <em>due</em> — a to-do item records no
+           completion time, so this is not the same as when it was finished.</p></div>
+
+      <div class="statrow">
+        ${stat(`${rate}%`, "completed overall")}
+        ${stat(overdue.length, "overdue now", overdue.length ? "bad" : "good")}
+        ${stat(worst ? `${worst}d` : "–", "longest outstanding", worst >= 3 ? "bad" : "")}
+        ${stat(WEEKDAY_SHORT[busiest], "busiest day")}
+      </div>
+
+      <div class="chartwrap">
+        <div class="charttitle">Last six weeks</div>
+        <div class="chart">
+          ${weeks
+            .map(
+              (w) => `
+            <div class="col ${w.current ? "now" : ""}">
+              <div class="bars" title="${w.total} due, ${w.done} done, ${w.late} late">
+                <div class="bar done" style="height:${(w.done / peak) * 100}%"></div>
+                <div class="bar open" style="height:${((w.open - w.late) / peak) * 100}%"></div>
+                <div class="bar late" style="height:${(w.late / peak) * 100}%"></div>
+              </div>
+              <div class="collabel">${w.label}</div>
+              <div class="coltotal">${w.total || ""}</div>
+            </div>`
+            )
+            .join("")}
+        </div>
+        <div class="legend">
+          <span><i class="sw done"></i>done</span>
+          <span><i class="sw open"></i>still open</span>
+          <span><i class="sw late"></i>late</span>
+        </div>
+      </div>
+
+      <div class="chartwrap">
+        <div class="charttitle">By person</div>
+        <table class="ptable">
+          <tr><th>Who</th><th>Due</th><th>Done</th><th>Late</th><th>Rate</th></tr>
+          ${perPerson
+            .map(
+              (r) => `
+            <tr>
+              <td>${iconMarkup(r.o.avatar || "🙂")} ${esc(r.o.name || r.o.id)}</td>
+              <td>${r.total}</td><td>${r.done}</td>
+              <td class="${r.late ? "bad" : ""}">${r.late}</td>
+              <td>${r.rate === null ? "–" : r.rate + "%"}</td>
+            </tr>`
+            )
+            .join("")}
+        </table>
+      </div>
+
+      ${real.length === 0
+        ? `<div class="note">No tasks yet — the report fills in as the board is used.</div>`
+        : ""}
+      <div class="note quiet">Completed tasks stay on their list, which is what makes
+        this history possible. Running <code>todo.remove_completed_items</code> empties it.</div>`;
   }
 
   /* ── Actions ───────────────────────────────────────────────────────────── */
@@ -1642,11 +1998,113 @@ FamilyTasksCard.styles = `
 ha-card {
   position: relative;
   overflow: hidden;
-  padding: 14px 14px 18px;
+  padding: 0 14px 18px;
   border-radius: var(--r);
-  background: var(--ft-bg, #FCFAF7);
+  /* A soft pastel wash rather than the dark dashboard theme. The colour has to
+     live HERE, on the card, not on the view's #root: card-mod on a dashboard's
+     root card does not reliably apply (verified — zero style tags injected),
+     while nested cards style normally. */
+  background:
+    radial-gradient(ellipse 70% 55% at 8% 0%,    rgba(255,225,230,0.85), transparent 62%),
+    radial-gradient(ellipse 65% 50% at 95% 8%,   rgba(217,236,251,0.85), transparent 62%),
+    radial-gradient(ellipse 80% 50% at 50% 102%, rgba(216,245,227,0.75), transparent 62%),
+    linear-gradient(165deg, #FDFBF7 0%, #FBF6EF 55%, #F7F2EA 100%);
+  color: #3A342E;
   font-family: var(--paper-font-body1_-_font-family, system-ui, sans-serif);
+  /* Panel view: fill the screen so the pastel reaches every edge. */
+  min-height: var(--ft-min-height, 100vh);
+  box-sizing: border-box;
 }
+
+/* ── Top bar ──
+ * A kiosk hides HA's own header, so without this there is no way back to the
+ * overview and no way to reach the other pages. It is sticky because the board
+ * scrolls and "how do I get out of here" must never be scrolled off. */
+.topbar {
+  position: sticky; top: 0; z-index: 8;
+  display: flex; align-items: center; gap: 10px;
+  margin: 0 -14px 10px; padding: 10px 14px;
+  background: rgba(253,251,247,.82);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid rgba(0,0,0,.06);
+}
+.back, .tab {
+  border: 0; cursor: pointer; font-family: inherit;
+  display: inline-flex; align-items: center; gap: 6px;
+  border-radius: 999px; padding: 9px 15px;
+  font-size: 15px; font-weight: 700; color: #6B6158;
+  background: rgba(0,0,0,.05);
+}
+.back { font-size: 19px; }
+.back span { font-size: 14px; }
+.back:hover, .tab:hover { background: rgba(0,0,0,.09); }
+.tabs { display: flex; gap: 6px; margin: 0 auto; }
+.tab.on { background: #fff; color: #2E2A26; box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+.topspacer { width: 76px; }
+@media (max-width: 620px) {
+  .tab span { display: none; }         /* icons only when it gets tight */
+  .tab { padding: 9px 13px; font-size: 17px; }
+  .topspacer { display: none; }
+}
+
+/* ── Scoreboard & report shell ── */
+.panel { padding-top: 4px; }
+.pagehead h2 { margin: 6px 0 2px; font-size: 24px; font-weight: 800; letter-spacing: -.3px; }
+.pagehead p { margin: 0 0 16px; font-size: 13.5px; color: #857B72; line-height: 1.5; }
+.note {
+  background: rgba(255,244,204,.75); border-radius: 14px;
+  padding: 12px 14px; font-size: 13px; line-height: 1.5; color: #6B5A22;
+  margin-bottom: 14px;
+}
+.note.quiet { background: rgba(0,0,0,.035); color: #857B72; }
+.note code { background: rgba(0,0,0,.07); border-radius: 5px; padding: 1px 5px; }
+
+.scoregrid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+.scorecard {
+  position: relative; background: var(--bg); color: var(--ink);
+  border-radius: 22px; padding: 18px 16px; text-align: center;
+  box-shadow: 0 2px 8px rgba(0,0,0,.07);
+}
+.scorecard.lead { box-shadow: 0 0 0 3px #F5D25B, 0 6px 18px rgba(0,0,0,.12); }
+.crown { position: absolute; top: -12px; left: 50%; transform: translateX(-50%); font-size: 26px; }
+.scoreava { font-size: 40px; line-height: 1; }
+.scoreava ha-icon { --mdc-icon-size: 40px; }
+.scorename { font-size: 17px; font-weight: 800; margin-top: 4px; }
+.scorestars { font-size: 44px; font-weight: 900; line-height: 1.1; letter-spacing: -1px; }
+.scorestars span { font-size: 20px; margin-left: 4px; }
+.scorebits { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 8px; }
+.bit { background: rgba(255,255,255,.7); border-radius: 999px; padding: 3px 10px; font-size: 12px; font-weight: 700; }
+.bit.bad { background: #E4572E; color: #fff; }
+
+.statrow { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); margin-bottom: 18px; }
+.stat { background: #fff; border-radius: 18px; padding: 14px; text-align: center; box-shadow: 0 1px 4px rgba(0,0,0,.07); }
+.stat b { display: block; font-size: 30px; font-weight: 900; letter-spacing: -1px; color: #2E2A26; }
+.stat span { font-size: 12px; font-weight: 700; color: #857B72; }
+.stat.bad b { color: #C4441F; }
+.stat.good b { color: #2F7A57; }
+
+.chartwrap { background: #fff; border-radius: 20px; padding: 16px; margin-bottom: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.07); }
+.charttitle { font-size: 13px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; color: #857B72; margin-bottom: 12px; }
+.chart { display: flex; align-items: flex-end; gap: 8px; height: 170px; }
+.col { flex: 1 1 0; display: flex; flex-direction: column; align-items: center; height: 100%; }
+.bars { flex: 1 1 auto; width: 100%; max-width: 46px; display: flex; flex-direction: column-reverse; justify-content: flex-start; }
+.bar { width: 100%; border-radius: 4px; margin-top: 2px; min-height: 0; transition: height .4s cubic-bezier(.34,1.56,.64,1); }
+.bar.done { background: #7FD3A6; }
+.bar.open { background: #D9DCE1; }
+.bar.late { background: #E4572E; }
+.col.now .collabel { color: #2E2A26; font-weight: 900; }
+.collabel { font-size: 11.5px; font-weight: 700; color: #9A9089; margin-top: 6px; }
+.coltotal { font-size: 12px; font-weight: 800; color: #6B6158; }
+.legend { display: flex; gap: 14px; margin-top: 12px; font-size: 12px; font-weight: 700; color: #857B72; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.sw { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+.sw.done { background: #7FD3A6; } .sw.open { background: #D9DCE1; } .sw.late { background: #E4572E; }
+
+.ptable { width: 100%; border-collapse: collapse; font-size: 14px; }
+.ptable th { text-align: left; font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: #9A9089; padding-bottom: 6px; }
+.ptable td { padding: 9px 0; border-top: 1px solid rgba(0,0,0,.06); font-weight: 700; color: #4A443E; }
+.ptable td:first-child { display: flex; align-items: center; gap: 7px; }
+.ptable td.bad { color: #C4441F; }
 
 /* ── Header ── */
 .head { display: flex; flex-direction: column; gap: 10px; }
@@ -1819,10 +2277,22 @@ button.tag.claim {
 }
 button.tag.claim:hover { filter: brightness(1.15); }
 
-/* ── Drag ── */
-.task.dragging { opacity: .4; transform: scale(.98); }
+/* ── Drag ──
+ * No touch-action:none on tiles: that would stop a finger starting on a
+ * task from scrolling the board, and on a full screen of tasks that means no
+ * scrolling at all. The long-press gate does the job instead. */
+.task.pressing { transform: scale(.97); transition: transform .18s ease; }
+.task.dragging { opacity: .25; }
 .task.dropinto { box-shadow: 0 -4px 0 -1px #7FD3A6, 0 1px 3px rgba(0,0,0,.07); }
 .day.dropday { outline: 3px dashed rgba(127,211,166,.85); outline-offset: -3px; }
+.task.ghost {
+  position: fixed; z-index: 60; margin: 0;
+  pointer-events: none;            /* or it hit-tests as its own drop target */
+  transform: scale(1.04) rotate(-1.5deg);
+  box-shadow: 0 14px 34px rgba(0,0,0,.28);
+  opacity: .96;
+}
+.task.ghost .subs { display: none; }  /* keep the carried tile small */
 
 /* ── FAB ── */
 .fab {

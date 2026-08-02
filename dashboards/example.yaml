@@ -1,39 +1,43 @@
-# A complete working dashboard. Register it in configuration.yaml:
+# 🧸 Tasks — hand-authored (like home.yaml): it is a single custom card, so a
+# generator would have nothing to generate.
 #
-#   lovelace:
-#     dashboards:
-#       tasks-dashboard:
-#         mode: yaml
-#         title: "🧸 Tasks"
-#         icon: mdi:checkbox-multiple-marked-circle-outline
-#         show_in_sidebar: true
-#         filename: dashboards/example.yaml
+# Kiosk, matching 🏠 Home. That hides HA's own header and sidebar, which is
+# exactly why the card draws its own top bar — without one there is no way back
+# to the overview and no way to reach the Scoreboard or Report.
 title: 🧸 Tasks
+kiosk_mode:
+  kiosk: true
+  ignore_entity_settings: true
 views:
   - title: Tasks
     path: tasks
-    type: sections
-    max_columns: 1
-    sections:
-      - type: grid
-        cards:
-          - type: custom:family-tasks-card
-            title: Family tasks
-            default_view: day
-            recurring_list: todo.tasks_recurring
-            owners:
-              - id: alice
-                name: Alice
-                list: todo.tasks_alice
-                color: sky
-                avatar: "👧"
-              - id: bob
-                name: Bob
-                list: todo.tasks_bob
-                color: peach
-                avatar: "🧒"
-              - id: family
-                name: Everyone
-                list: todo.tasks_family
-                color: mint
-                avatar: "🏠"
+    icon: mdi:checkbox-multiple-marked-circle-outline
+    # panel so the card fills the screen and its pastel background reaches every
+    # edge. The background lives on the CARD, not on a #root rule here:
+    # card-mod on a dashboard's ROOT card does not reliably apply.
+    type: panel
+    cards:
+      - type: custom:family-tasks-card
+        title: Family tasks
+        default_view: day
+        recurring_list: todo.tasks_recurring
+        back_path: /lovelace/0
+        owners:
+          - id: alice
+            name: Alice
+            list: todo.tasks_alice
+            color: sky
+            avatar: "👧"
+          - id: bob
+            name: Bob
+            list: todo.tasks_bob
+            color: rose
+            avatar: "🧒"
+          - id: family
+            name: Everyone
+            list: todo.tasks_family
+            color: mint
+            avatar: "🏠"
+            # Where "up for grabs" work parks. It must not be a person's
+            # list, or unassigned tasks would count toward their total.
+            shared: true

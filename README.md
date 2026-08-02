@@ -40,7 +40,14 @@ This is the same idea, running locally, on hardware you already own.
 - **Stars** — per task, not flat, and taken back if you un-tick.
 - **Streaks** — consecutive days cleared, per person.
 - **Late-task alerts** through the critical-alerts engine (optional).
-- **Drag to reschedule and reorder** on desktop.
+- **Drag to reschedule and reorder — on iPad, iPhone and desktop.** Press and
+  hold, then drag. Reorder within a day or drop onto another day; the board
+  auto-scrolls at the edges.
+- **Scoreboard** — stars, streaks and today's progress per person.
+- **Report** — six weeks of due / done / late, completion rate, longest
+  outstanding and busiest weekday.
+- **Kiosk-friendly** — a sticky top bar with a back button and page tabs, since
+  kiosk mode hides Home Assistant's own header.
 - **Responsive.** Verified at 390 px; the week view stacks rather than hiding
   days behind a horizontal scroll nobody discovers.
 
@@ -49,9 +56,10 @@ This is the same idea, running locally, on hardware you already own.
 - **No reward catalogue.** Stars accumulate; what they buy is between you and
   the child.
 - **No cloud, no account, no subscription.**
-- **Drag is desktop-only.** It uses HTML5 drag-and-drop, which iOS Safari will
-  not start from a plain touch. Everything drag does is also reachable from the
-  edit sheet, so the board is never drag-only.
+- **The report groups by the week a task was DUE, not when it was finished.** A
+  to-do item records no completion time. For a board where things are meant to
+  be done on their day that is the useful reading, but it is not the same
+  measurement, and the card says so on screen.
 
 ---
 
@@ -189,6 +197,7 @@ owners:
 | `recurring_list` | — | **Required.** The templates list |
 | `owners` | — | **Required.** `id`, `name`, `list`, `color`, `avatar` |
 | `first_weekday` | `auto` | `auto` follows HA's locale; or name a day |
+| `back_path` | `/lovelace/0` | Where the top bar's back button goes |
 
 Mark one owner `shared: true` — that is where 🙋 up-for-grabs work parks. It must
 not be a person's list, or unassigned tasks would count toward their total. With
@@ -240,6 +249,13 @@ returns valid, the entities are created, nothing is logged, and they sit at
 midnight and renders as the previous day anywhere west of Greenwich. The card
 uses local `YYYY-MM-DD` strings and `parseYmd()` throughout.
 
+**Do not add `touch-action: none` to the task tiles.** It is the tempting
+one-line "fix" for touch drag and it breaks scrolling: a finger starting on a
+task could no longer scroll the board, and the board is mostly tasks. Drag is
+gated on a 200 ms long press instead — the browser has not committed to a scroll
+while the finger is still, so `preventDefault()` on a non-passive `touchmove`
+still works from that moment on. Same approach as Trello and SortableJS.
+
 **Hard-refresh after updating the card.** Lovelace caches resources
 aggressively; bump `?v=` on the resource URL if it will not budge.
 
@@ -250,8 +266,6 @@ aggressively; bump `?v=` on the resource URL if it will not budge.
 Ranked roughly by value over effort. PRs welcome.
 
 1. **A reward catalogue** — spend stars on things, with a redemption log.
-2. **Touch drag** — the HTML5 path does not fire on iOS; a pointer-event
-   fallback would need a long-press threshold so it does not fight scrolling.
 3. **Photo-proof completion.**
 4. **Sound on completion** through a media player, or in-card on tap.
 5. **Kiosk-safe mode** — destructive controls behind a PIN. UI-only: Lovelace
