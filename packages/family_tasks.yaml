@@ -88,8 +88,8 @@ automation:
         target:
           entity_id:
             &task_lists
-            - todo.tasks_bruno      # ← EDIT: one entry per person
-            - todo.tasks_leticia
+            - todo.tasks_alice      # ← EDIT: one entry per person
+            - todo.tasks_bob
             - todo.tasks_family
         data:
           status: needs_action
@@ -144,7 +144,7 @@ automation:
                      | regex_replace(';?rotate=[^;]+', '')
                      | regex_replace('^::', '') }}
                 # ── Rotation: "whose turn is it" ──────────────────────────
-                # `rotate=todo.tasks_bruno,todo.tasks_leticia` on a TEMPLATE
+                # `rotate=todo.tasks_alice,todo.tasks_bob` on a TEMPLATE
                 # makes each occurrence land on the next person in the ring.
                 # The position is not stored separately — it is simply where
                 # `owner=` currently points, so there is no counter that can
@@ -259,45 +259,45 @@ template:
           today: "{{ now().strftime('%Y-%m-%d') }}"
 
     sensor:
-      - name: "Tasks open Bruno"
-        unique_id: tasks_open_bruno
+      - name: "Tasks open Alice"
+        unique_id: tasks_open_alice
         icon: mdi:clipboard-check-outline
         state: >-
-          {{ open_items['todo.tasks_bruno']['items']
+          {{ open_items['todo.tasks_alice']['items']
              | selectattr('due', 'defined') | selectattr('due', 'le', today) | list | count
-             + open_items['todo.tasks_bruno']['items']
+             + open_items['todo.tasks_alice']['items']
              | rejectattr('due', 'defined') | list | count }}
         attributes:
           # `overdue` is the number that will drive notifications later; the
           # titles ride along so the message can name them without a second pass.
           overdue: >-
-            {{ open_items['todo.tasks_bruno']['items'] | selectattr('due', 'defined')
+            {{ open_items['todo.tasks_alice']['items'] | selectattr('due', 'defined')
                | selectattr('due', 'lt', today) | list | count }}
           overdue_titles: >-
-            {{ open_items['todo.tasks_bruno']['items'] | selectattr('due', 'defined')
+            {{ open_items['todo.tasks_alice']['items'] | selectattr('due', 'defined')
                | selectattr('due', 'lt', today) | map(attribute='summary') | list }}
-          total_open: "{{ open_items['todo.tasks_bruno']['items'] | count }}"
-          list: "todo.tasks_bruno"
+          total_open: "{{ open_items['todo.tasks_alice']['items'] | count }}"
+          list: "todo.tasks_alice"
 
-      - name: "Tasks open Leticia"
-        unique_id: tasks_open_leticia
+      - name: "Tasks open Bob"
+        unique_id: tasks_open_bob
         icon: mdi:clipboard-check-outline
         state: >-
-          {{ open_items['todo.tasks_leticia']['items']
+          {{ open_items['todo.tasks_bob']['items']
              | selectattr('due', 'defined') | selectattr('due', 'le', today) | list | count
-             + open_items['todo.tasks_leticia']['items']
+             + open_items['todo.tasks_bob']['items']
              | rejectattr('due', 'defined') | list | count }}
         attributes:
           # `overdue` is the number that will drive notifications later; the
           # titles ride along so the message can name them without a second pass.
           overdue: >-
-            {{ open_items['todo.tasks_leticia']['items'] | selectattr('due', 'defined')
+            {{ open_items['todo.tasks_bob']['items'] | selectattr('due', 'defined')
                | selectattr('due', 'lt', today) | list | count }}
           overdue_titles: >-
-            {{ open_items['todo.tasks_leticia']['items'] | selectattr('due', 'defined')
+            {{ open_items['todo.tasks_bob']['items'] | selectattr('due', 'defined')
                | selectattr('due', 'lt', today) | map(attribute='summary') | list }}
-          total_open: "{{ open_items['todo.tasks_leticia']['items'] | count }}"
-          list: "todo.tasks_leticia"
+          total_open: "{{ open_items['todo.tasks_bob']['items'] | count }}"
+          list: "todo.tasks_bob"
 
       - name: "Tasks open Family"
         unique_id: tasks_open_family
@@ -352,8 +352,8 @@ template:
           # Pre-rendered "Title (Person, 3d)" strings so the alert message can
           # name the tasks without re-deriving anything in the alert template.
           overdue_detail: >-
-            {% set names = {'todo.tasks_bruno': 'Bruno',
-                            'todo.tasks_leticia': 'Leticia',
+            {% set names = {'todo.tasks_alice': 'Alice',
+                            'todo.tasks_bob': 'Bob',
                             'todo.tasks_family': 'Everyone'} %}
             {% set ns = namespace(o=[]) %}
             {% for eid, payload in open_items.items() %}

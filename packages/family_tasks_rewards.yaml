@@ -21,15 +21,15 @@
 
 input_number:
   # ── Star balances ──────────────────────────────────────────────────────────
-  tasks_stars_bruno:
-    name: Stars Bruno
+  tasks_stars_alice:
+    name: Stars Alice
     icon: mdi:star-circle
     min: 0
     max: 99999
     step: 1
     mode: box
-  tasks_stars_leticia:
-    name: Stars Leticia
+  tasks_stars_bob:
+    name: Stars Bob
     icon: mdi:star-circle
     min: 0
     max: 99999
@@ -44,15 +44,15 @@ input_number:
     mode: box
 
   # ── Streaks ────────────────────────────────────────────────────────────────
-  tasks_streak_bruno:
-    name: Streak Bruno
+  tasks_streak_alice:
+    name: Streak Alice
     icon: mdi:fire
     min: 0
     max: 3650
     step: 1
     mode: box
-  tasks_streak_leticia:
-    name: Streak Leticia
+  tasks_streak_bob:
+    name: Streak Bob
     icon: mdi:fire
     min: 0
     max: 3650
@@ -82,12 +82,12 @@ input_number:
 input_datetime:
   # The last date each person cleared everything. Date-only. Durable across
   # restarts, which a trigger-based template sensor is NOT.
-  tasks_last_cleared_bruno:
-    name: Bruno last cleared
+  tasks_last_cleared_alice:
+    name: Alice last cleared
     has_date: true
     has_time: false
-  tasks_last_cleared_leticia:
-    name: Leticia last cleared
+  tasks_last_cleared_bob:
+    name: Bob last cleared
     has_date: true
     has_time: false
   tasks_last_cleared_family:
@@ -142,8 +142,8 @@ automation:
       - action: todo.get_items
         target:
           entity_id: &task_lists
-            - todo.tasks_bruno
-            - todo.tasks_leticia
+            - todo.tasks_alice
+            - todo.tasks_bob
             - todo.tasks_family
         data:
           status: needs_action
@@ -160,10 +160,10 @@ automation:
           yesterday: "{{ (now() - timedelta(days=1)).strftime('%Y-%m-%d') }}"
           people: >-
             {{ [
-                 {'list':'todo.tasks_bruno',   'streak':'input_number.tasks_streak_bruno',
-                  'last':'input_datetime.tasks_last_cleared_bruno'},
-                 {'list':'todo.tasks_leticia', 'streak':'input_number.tasks_streak_leticia',
-                  'last':'input_datetime.tasks_last_cleared_leticia'},
+                 {'list':'todo.tasks_alice',   'streak':'input_number.tasks_streak_alice',
+                  'last':'input_datetime.tasks_last_cleared_alice'},
+                 {'list':'todo.tasks_bob', 'streak':'input_number.tasks_streak_bob',
+                  'last':'input_datetime.tasks_last_cleared_bob'},
                  {'list':'todo.tasks_family',  'streak':'input_number.tasks_streak_family',
                   'last':'input_datetime.tasks_last_cleared_family'}
                ] }}

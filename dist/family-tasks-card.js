@@ -276,8 +276,8 @@ class FamilyTasksCard extends HTMLElement {
       type: "custom:family-tasks-card",
       title: "Family tasks",
       owners: [
-        { id: "bruno", name: "Bruno", list: "todo.tasks_bruno", color: "sky", avatar: "🧔" },
-        { id: "leticia", name: "Leticia", list: "todo.tasks_leticia", color: "rose", avatar: "👩" },
+        { id: "alice", name: "Alice", list: "todo.tasks_alice", color: "sky", avatar: "👧" },
+        { id: "bob", name: "Bob", list: "todo.tasks_bob", color: "rose", avatar: "🧒" },
         { id: "family", name: "Everyone", list: "todo.tasks_family", color: "mint", avatar: "🏠" },
       ],
       recurring_list: "todo.tasks_recurring",
@@ -990,7 +990,7 @@ class FamilyTasksCard extends HTMLElement {
     root.querySelector(".range").textContent = range;
 
     // Counted over the visible DAYS but ignoring the owner filter: how much
-    // Leticia has left is a fact about Leticia, not about who the board is
+    // somebody has left is a fact about them, not about who the board is
     // filtered to. Counting the filtered set made every other chip fall to
     // zero — and a zero renders as a tick, so filtering to one person made
     // everyone ELSE look ticked and nothing ever appeared to un-tick.

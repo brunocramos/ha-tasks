@@ -1,4 +1,4 @@
-# ha-family-tasks
+# ha-tasks
 
 A family task board for Home Assistant that a four-year-old can operate.
 
