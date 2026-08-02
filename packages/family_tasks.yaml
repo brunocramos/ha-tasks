@@ -141,7 +141,26 @@ automation:
                 inst_meta: >-
                   {{ meta_line
                      | regex_replace(';?owner=[^;]+', '')
+                     | regex_replace(';?rotate=[^;]+', '')
                      | regex_replace('^::', '') }}
+                # ── Rotation: "whose turn is it" ──────────────────────────
+                # `rotate=todo.tasks_bruno,todo.tasks_leticia` on a TEMPLATE
+                # makes each occurrence land on the next person in the ring.
+                # The position is not stored separately — it is simply where
+                # `owner=` currently points, so there is no counter that can
+                # drift out of step with reality, and editing `owner=` by hand
+                # sets the turn exactly as you would expect.
+                rota: >-
+                  {{ meta_line | regex_findall('rotate=([^;]+)') | first | default('')
+                     | replace(' ', '') }}
+                next_owner: >-
+                  {% set ring = rota.split(',') | reject('eq', '') | list %}
+                  {% if ring | count < 2 %}
+                    {{ owner_list }}
+                  {% else %}
+                    {% set i = ring.index(owner_list) if owner_list in ring else -1 %}
+                    {{ ring[(i + 1) % (ring | count)] }}
+                  {% endif %}
 
             - alias: "Give the owner today's copy"
               action: todo.add_item
@@ -161,6 +180,11 @@ automation:
                 entity_id: todo.tasks_recurring
               data:
                 item: "{{ repeat.item.uid }}"
+                # Hand the baton on at the same moment the date advances, so a
+                # single run can never materialise twice for the same person.
+                description: >-
+                  {{ (note ~ '\n' if note else '') ~
+                     (meta_line | regex_replace('owner=[^;]+', 'owner=' ~ next_owner | trim)) }}
                 due_date: >-
                   {% set d = today | as_datetime %}
                   {% set base = due | as_datetime %}
@@ -313,3 +337,29 @@ template:
                                           | selectattr('due', 'lt', today) | list | count}) %}
             {% endfor %}
             {{ ns.d }}
+          # How late is the WORST one. The critical-alerts block thresholds on
+          # this rather than on the count, because "one thing is four days late"
+          # needs a human and "six things are due today" does not.
+          max_days_late: >-
+            {% set ns = namespace(m=0) %}
+            {% for _, payload in open_items.items() %}
+              {% for it in payload['items'] if it.due is defined and it.due < today %}
+                {% set d = ((today | as_datetime) - (it.due | string)[:10] | as_datetime).days %}
+                {% if d > ns.m %}{% set ns.m = d %}{% endif %}
+              {% endfor %}
+            {% endfor %}
+            {{ ns.m }}
+          # Pre-rendered "Title (Person, 3d)" strings so the alert message can
+          # name the tasks without re-deriving anything in the alert template.
+          overdue_detail: >-
+            {% set names = {'todo.tasks_bruno': 'Bruno',
+                            'todo.tasks_leticia': 'Leticia',
+                            'todo.tasks_family': 'Everyone'} %}
+            {% set ns = namespace(o=[]) %}
+            {% for eid, payload in open_items.items() %}
+              {% for it in payload['items'] if it.due is defined and it.due < today %}
+                {% set d = ((today | as_datetime) - (it.due | string)[:10] | as_datetime).days %}
+                {% set ns.o = ns.o + [it.summary ~ ' (' ~ names.get(eid, eid) ~ ', ' ~ d ~ 'd)'] %}
+              {% endfor %}
+            {% endfor %}
+            {{ ns.o | sort }}

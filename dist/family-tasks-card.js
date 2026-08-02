@@ -25,7 +25,7 @@
  *    previous day west of Greenwich, which is exactly where this house is.
  */
 
-const CARD_VERSION = "1.0.0";
+const CARD_VERSION = "1.1.0";
 
 /* ── Pastel palette ────────────────────────────────────────────────────────
  * Chosen to stay legible on the wall iPad at reduced brightness: the tile
@@ -59,6 +59,16 @@ const ICON_CHOICES = [
 
 const WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const WEEKDAY_KEY = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+/* Parts of the day. Skylight groups tasks this way and it is the single most
+ * useful thing for a child who cannot read a clock: "what do I do NOW" becomes
+ * answerable without an adult. `anytime` renders unbanded. */
+const BANDS = [
+  { v: "morning",   label: "Morning",   icon: "🌅", from: 0,  to: 11 },
+  { v: "afternoon", label: "Afternoon", icon: "☀️", from: 12, to: 16 },
+  { v: "evening",   label: "Evening",   icon: "🌙", from: 17, to: 23 },
+  { v: "anytime",   label: "Anytime",   icon: "🕒", from: 0,  to: 23 },
+];
 
 const REPEAT_CHOICES = [
   { v: "",         label: "Once" },
@@ -104,10 +114,36 @@ function weekdayOf(s) {
   return parseYmd(s).getDay();
 }
 
-/** Monday-based start of the week containing `s`. */
-function startOfWeek(s) {
+/**
+ * Start of the week containing `s`, honouring where the week actually begins.
+ *
+ * `firstDay` is 0=Sunday … 6=Saturday. Home Assistant carries the user's own
+ * setting in `hass.locale.first_weekday` ("sunday", "monday", … or "language",
+ * meaning "ask the locale"), so this is not a constant: a US household starts
+ * Sunday and a UK one starts Monday, and a week grid that disagrees with the
+ * wall calendar next to it is quietly wrong every single day.
+ */
+function startOfWeek(s, firstDay = 1) {
   const dow = weekdayOf(s);
-  return addDays(s, dow === 0 ? -6 : 1 - dow);
+  return addDays(s, -((dow - firstDay + 7) % 7));
+}
+
+const DAY_INDEX = { sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6 };
+
+/** Resolve hass.locale.first_weekday to 0–6, falling back to the language. */
+function firstWeekday(hass) {
+  const pref = hass && hass.locale && hass.locale.first_weekday;
+  if (pref && pref !== "language" && pref in DAY_INDEX) return DAY_INDEX[pref];
+  // "language" (or no preference): ask Intl, which knows per-region rules.
+  try {
+    const lang = (hass && hass.locale && hass.locale.language) || navigator.language;
+    const info = new Intl.Locale(lang).weekInfo || new Intl.Locale(lang).getWeekInfo();
+    // Intl reports 1=Monday … 7=Sunday; this file uses 0=Sunday … 6=Saturday.
+    if (info && info.firstDay) return info.firstDay % 7;
+  } catch (e) {
+    /* Intl.Locale.weekInfo is not everywhere yet — Monday is the safe default. */
+  }
+  return 1;
 }
 
 function humanDay(s) {
@@ -208,6 +244,7 @@ class FamilyTasksCard extends HTMLElement {
     this._filterOwner = null;  // owner id, or null for everyone
     this._busy = new Set();    // uids mid-animation, so a refetch cannot flicker them back
     this._celebrated = new Set();
+    this._seenOpen = new Set(); // scopes actually observed with open work
     this._fetchToken = 0;
   }
 
@@ -274,6 +311,17 @@ class FamilyTasksCard extends HTMLElement {
     return [...this._config.owners.map((o) => o.list), this._config.recurring_list];
   }
 
+  /** Where the week starts: card config wins, then HA's locale, then Monday. */
+  _firstDay() {
+    const c = this._config && this._config.first_weekday;
+    if (c != null && c !== "" && c !== "auto") {
+      if (typeof c === "number") return ((c % 7) + 7) % 7;
+      const k = String(c).toLowerCase();
+      if (k in DAY_INDEX) return DAY_INDEX[k];
+    }
+    return firstWeekday(this._hass);
+  }
+
   _ownerOf(listEntity) {
     return this._config.owners.find((o) => o.list === listEntity) || null;
   }
@@ -324,6 +372,19 @@ class FamilyTasksCard extends HTMLElement {
           color: PALETTE[meta.color] ? meta.color : owner.color || DEFAULT_COLOR,
           repeat: meta.repeat || "",
           key: meta.key || "",
+          // Part of day. Pre-readers cannot read a clock, so "when do I do
+          // this" has to be a band, not a time. `anytime` is the default and
+          // renders unbanded so simple boards stay simple.
+          band: BANDS.some((b) => b.v === meta.when) ? meta.when : "anytime",
+          // Stars are per task on purpose: if putting shoes away is worth the
+          // same as mowing the lawn, the whole scheme stops meaning anything.
+          stars: meta.stars == null || meta.stars === "" ? 1 : Math.max(0, parseInt(meta.stars, 10) || 0),
+          // Claimable work sits on a shared list until somebody takes it.
+          claim: meta.claim === "1",
+          // Manual sort position within its day. Blank sorts after numbered.
+          order: meta.order === "" || meta.order == null ? null : parseInt(meta.order, 10),
+          // Subtask of a routine, referencing the parent's series key.
+          parent: meta.parent || "",
           meta,
         });
       }
@@ -347,13 +408,31 @@ class FamilyTasksCard extends HTMLElement {
         if (t.due === day) return true;
         return isToday && !t.done && t.due < today;
       })
-      .sort((a, b) => {
-        if (a.done !== b.done) return a.done ? 1 : -1;
-        const la = a.due && a.due < today ? daysBetween(a.due, today) : 0;
-        const lb = b.due && b.due < today ? daysBetween(b.due, today) : 0;
-        if (la !== lb) return lb - la; // most overdue first
-        return a.title.localeCompare(b.title);
-      });
+      .sort((a, b) => this._compare(a, b, today));
+  }
+
+  /**
+   * Sort order within a day.
+   *
+   * A MANUAL position beats everything except "done sinks to the bottom" —
+   * if somebody dragged a task to the top, an overdue one arriving later must
+   * not silently steal that slot. Unordered tasks keep the old behaviour and
+   * sort after the ordered ones, so a board nobody has ever dragged looks
+   * exactly as it did before.
+   */
+  _compare(a, b, today) {
+    if (a.done !== b.done) return a.done ? 1 : -1;
+    const oa = a.order == null || Number.isNaN(a.order) ? null : a.order;
+    const ob = b.order == null || Number.isNaN(b.order) ? null : b.order;
+    if (oa !== null || ob !== null) {
+      if (oa === null) return 1;
+      if (ob === null) return -1;
+      if (oa !== ob) return oa - ob;
+    }
+    const la = a.due && a.due < today ? daysBetween(a.due, today) : 0;
+    const lb = b.due && b.due < today ? daysBetween(b.due, today) : 0;
+    if (la !== lb) return lb - la; // most overdue first
+    return a.title.localeCompare(b.title);
   }
 
   /* ── Rendering ─────────────────────────────────────────────────────────── */
@@ -365,7 +444,7 @@ class FamilyTasksCard extends HTMLElement {
     const all = this._tasks();
     const days =
       this._view === "week"
-        ? Array.from({ length: 7 }, (_, i) => addDays(startOfWeek(this._anchor), i))
+        ? Array.from({ length: 7 }, (_, i) => addDays(startOfWeek(this._anchor, this._firstDay()), i))
         : [this._anchor];
 
     this._renderHeader(all, days);
@@ -402,14 +481,14 @@ class FamilyTasksCard extends HTMLElement {
       const b = e.target.closest(".viewbtn");
       if (!b) return;
       this._view = b.dataset.view;
-      this._anchor = this._view === "week" ? startOfWeek(todayYmd()) : todayYmd();
+      this._anchor = this._view === "week" ? startOfWeek(todayYmd(), this._firstDay()) : todayYmd();
       this._render();
     });
     root.querySelector(".navrow").addEventListener("click", (e) => {
       const b = e.target.closest(".nav");
       if (!b) return;
       const step = Number(b.dataset.nav);
-      if (step === 0) this._anchor = this._view === "week" ? startOfWeek(todayYmd()) : todayYmd();
+      if (step === 0) this._anchor = this._view === "week" ? startOfWeek(todayYmd(), this._firstDay()) : todayYmd();
       else this._anchor = addDays(this._anchor, step * (this._view === "week" ? 7 : 1));
       this._render();
     });
@@ -421,10 +500,33 @@ class FamilyTasksCard extends HTMLElement {
     });
     root.querySelector(".fab").addEventListener("click", () => this._openDialog(null));
     root.querySelector(".board").addEventListener("click", (e) => {
+      // A drag that ends on the tile it started on still fires a click; without
+      // this the drop would immediately reopen the edit sheet.
+      if (this._justDragged) {
+        this._justDragged = false;
+        return;
+      }
+      const claim = e.target.closest(".claim");
+      if (claim) {
+        e.stopPropagation();
+        this._openClaim(claim.closest(".task").dataset.uid);
+        return;
+      }
+      const subcheck = e.target.closest(".subcheck");
+      if (subcheck) {
+        e.stopPropagation();
+        this._toggle(subcheck.closest(".sub").dataset.uid);
+        return;
+      }
       const check = e.target.closest(".check");
       if (check) {
         e.stopPropagation();
         this._toggle(check.closest(".task").dataset.uid);
+        return;
+      }
+      const sub = e.target.closest(".sub");
+      if (sub) {
+        this._openDialog(sub.dataset.uid);
         return;
       }
       const add = e.target.closest(".dayadd");
@@ -434,6 +536,65 @@ class FamilyTasksCard extends HTMLElement {
       }
       const task = e.target.closest(".task");
       if (task) this._openDialog(task.dataset.uid);
+    });
+    this._wireDrag(root.querySelector(".board"));
+  }
+
+  /**
+   * Drag to reschedule (drop on another day) and to reorder (drop on a task).
+   *
+   * HTML5 drag-and-drop, not pointer events, deliberately: it gives keyboard
+   * and assistive-tech users the platform's own affordances for free, and it
+   * does not fight the scroll container the way a hand-rolled touch drag does.
+   * The trade is that iOS Safari does not fire it from a plain touch — so this
+   * is a mouse/trackpad and desktop feature, and every action it performs is
+   * also reachable from the edit sheet. The board is never drag-only.
+   */
+  _wireDrag(board) {
+    board.addEventListener("dragstart", (e) => {
+      const task = e.target.closest(".task");
+      if (!task) return;
+      this._dragUid = task.dataset.uid;
+      task.classList.add("dragging");
+      e.dataTransfer.effectAllowed = "move";
+      // Firefox refuses to start a drag without payload.
+      e.dataTransfer.setData("text/plain", task.dataset.uid);
+    });
+
+    board.addEventListener("dragend", () => {
+      board.querySelectorAll(".dragging, .dropinto, .dropday")
+        .forEach((el) => el.classList.remove("dragging", "dropinto", "dropday"));
+      this._dragUid = null;
+    });
+
+    board.addEventListener("dragover", (e) => {
+      if (!this._dragUid) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      board.querySelectorAll(".dropinto, .dropday")
+        .forEach((el) => el.classList.remove("dropinto", "dropday"));
+      const over = e.target.closest(".task");
+      const day = e.target.closest(".day");
+      if (over && over.dataset.uid !== this._dragUid) over.classList.add("dropinto");
+      else if (day) day.classList.add("dropday");
+    });
+
+    board.addEventListener("drop", async (e) => {
+      if (!this._dragUid) return;
+      e.preventDefault();
+      const uid = this._dragUid;
+      this._dragUid = null;
+      this._justDragged = true;
+      const over = e.target.closest(".task");
+      const dayEl = e.target.closest(".day");
+      board.querySelectorAll(".dragging, .dropinto, .dropday")
+        .forEach((el) => el.classList.remove("dragging", "dropinto", "dropday"));
+
+      if (over && over.dataset.uid !== uid) {
+        await this._reorder(uid, over.dataset.uid, over.dataset.day);
+      } else if (dayEl) {
+        await this._reschedule(uid, dayEl.dataset.day);
+      }
     });
   }
 
@@ -503,7 +664,7 @@ class FamilyTasksCard extends HTMLElement {
               <div class="daycount">${open === 0 ? (tasks.length ? "all done 🎉" : "") : `${open} left`}</div>
             </header>
             <div class="tasks">
-              ${tasks.map((t) => this._taskMarkup(t, day)).join("") ||
+              ${this._tasksMarkup(tasks, day) ||
                 `<div class="empty">Nothing here yet</div>`}
             </div>
             <button class="dayadd" data-day="${day}">＋ Add</button>
@@ -511,30 +672,97 @@ class FamilyTasksCard extends HTMLElement {
       })
       .join("");
 
-    // Fire the celebration once per day per transition into "all done".
+    // Celebrate a genuine TRANSITION into "all done", never merely arriving at
+    // a scope that was already clear.
+    //
+    // The gate is per scope (day + owner filter), because a single global "have
+    // I ever seen open work" flag fires a party the moment you filter to
+    // somebody who happens to be finished — which is not an achievement, it is
+    // a tap. `_seenOpen` records the scopes this card has actually watched be
+    // unfinished, so only those can graduate.
+    let partied = false;
     for (const day of days) {
       const tasks = this._tasksForDay(day, all);
       const allDone = tasks.length > 0 && tasks.every((t) => t.done);
       const id = `${day}:${this._filterOwner || "*"}`;
-      if (allDone && !this._celebrated.has(id)) {
-        this._celebrated.add(id);
-        if (this._everSeenOpen) this._celebrate();
-      }
       if (!allDone) {
+        this._seenOpen.add(id);
         this._celebrated.delete(id);
-        this._everSeenOpen = true;
+        continue;
+      }
+      if (this._seenOpen.has(id) && !this._celebrated.has(id)) {
+        this._celebrated.add(id);
+        // At most one party per render: clearing the last task of a week view
+        // must not stack seven overlapping confetti storms.
+        if (!partied) {
+          partied = true;
+          this._celebrate();
+        }
       }
     }
   }
 
-  _taskMarkup(t, day) {
+  /**
+   * A day's tasks, grouped into parts of the day and with routine subtasks
+   * nested under their parent.
+   *
+   * Banding only appears once something is actually banded — a board where
+   * everything is "anytime" renders as a plain list, so the feature costs
+   * nothing to households that ignore it.
+   */
+  _tasksMarkup(tasks, day) {
+    // Subtasks are drawn inside their parent, never as siblings.
+    const children = new Map();
+    for (const t of tasks) {
+      if (!t.parent) continue;
+      if (!children.has(t.parent)) children.set(t.parent, []);
+      children.get(t.parent).push(t);
+    }
+    const isChild = new Set([].concat(...[...children.values()]).map((t) => t.uid));
+    const top = tasks.filter((t) => !isChild.has(t.uid));
+
+    const banded = top.some((t) => t.band !== "anytime");
+    if (!banded) return top.map((t) => this._taskMarkup(t, day, children)).join("");
+
+    return BANDS.map((b) => {
+      const inBand = top.filter((t) => t.band === b.v);
+      if (!inBand.length) return "";
+      const left = inBand.filter((t) => !t.done).length;
+      const now = this._currentBand();
+      return `
+        <div class="band ${b.v === now ? "nowband" : ""}">
+          <div class="bandhead">
+            <span class="bandicon">${b.icon}</span>
+            <span class="bandname">${b.label}</span>
+            ${b.v === now ? `<span class="bandnow">now</span>` : ""}
+            <span class="bandcount">${left === 0 ? "✓" : left}</span>
+          </div>
+          ${inBand.map((t) => this._taskMarkup(t, day, children)).join("")}
+        </div>`;
+    }).join("");
+  }
+
+  /** Which band the clock is in, so "now" can be highlighted. */
+  _currentBand() {
+    const h = new Date().getHours();
+    const b = BANDS.find((x) => x.v !== "anytime" && h >= x.from && h <= x.to);
+    return b ? b.v : "anytime";
+  }
+
+  _taskMarkup(t, day, children) {
     const p = PALETTE[t.color] || PALETTE[DEFAULT_COLOR];
     const today = todayYmd();
     const lateBy = !t.done && t.due && t.due < today ? daysBetween(t.due, today) : 0;
     const carried = lateBy > 0 && day === today;
+    const kids = (children && t.key && children.get(t.key)) || [];
+    const kidsDone = kids.filter((k) => k.done).length;
+    // A claimable task is only offerable while it is unclaimed, open, and
+    // sitting on a shared list — claiming your own task is meaningless.
+    const claimable = t.claim && !t.done && this._config.owners.length > 1;
+
     return `
       <article class="task ${t.done ? "done" : ""} ${lateBy ? "late" : ""} ${this._busy.has(t.uid) ? "busy" : ""}"
-               data-uid="${esc(t.uid)}"
+               data-uid="${esc(t.uid)}" data-day="${esc(day)}" draggable="true"
                style="--bg:${p.bg};--ink:${p.ink};--dot:${p.dot}">
         <button class="check" aria-label="${t.done ? "Mark not done" : "Mark done"}">
           <span class="tick">✓</span>
@@ -543,13 +771,38 @@ class FamilyTasksCard extends HTMLElement {
         <div class="body">
           <div class="tname">${esc(t.title)}</div>
           ${t.note ? `<div class="tnote">${esc(t.note)}</div>` : ""}
+          ${kids.length
+            ? `<div class="subprogress">
+                 <div class="subbar"><i style="width:${Math.round((kidsDone / kids.length) * 100)}%"></i></div>
+                 <span>${kidsDone}/${kids.length}</span>
+               </div>`
+            : ""}
           <div class="tags">
             <span class="tag who"><span class="pip"></span>${esc(t.owner.name || t.owner.id)}</span>
+            ${t.stars > 0 ? `<span class="tag star">⭐ ${t.stars}</span>` : ""}
             ${t.repeat ? `<span class="tag rep">🔁 ${esc(this._repeatLabel(t.repeat))}</span>` : ""}
             ${carried ? `<span class="tag lateflag">⚠️ ${lateBy} day${lateBy > 1 ? "s" : ""} late</span>` : ""}
+            ${claimable ? `<button class="tag claim">🙋 Mine!</button>` : ""}
           </div>
         </div>
+        ${kids.length
+          ? `<div class="subs">${kids.map((k) => this._subMarkup(k)).join("")}</div>`
+          : ""}
       </article>`;
+  }
+
+  /** A routine step: same tick affordance, smaller, no tags. */
+  _subMarkup(k) {
+    const p = PALETTE[k.color] || PALETTE[DEFAULT_COLOR];
+    return `
+      <div class="sub ${k.done ? "done" : ""}" data-uid="${esc(k.uid)}"
+           style="--dot:${p.dot};--ink:${p.ink}">
+        <button class="check subcheck" aria-label="${k.done ? "Mark not done" : "Mark done"}">
+          <span class="tick">✓</span>
+        </button>
+        <span class="subicon">${iconMarkup(k.icon)}</span>
+        <span class="subname">${esc(k.title)}</span>
+      </div>`;
   }
 
   _repeatLabel(rule) {
@@ -580,6 +833,7 @@ class FamilyTasksCard extends HTMLElement {
         });
         // A repeating task rolls forward the moment it is ticked, so the next
         // one is visible immediately rather than at the nightly reconcile.
+        await this._awardStars(t, +1);
         if (t.repeat) await this._rollForward(t);
       } catch (err) {
         if (el) el.classList.remove("done", "justdone");
@@ -593,6 +847,8 @@ class FamilyTasksCard extends HTMLElement {
           item: uid,
           status: "needs_action",
         });
+        // Un-ticking takes the stars back, or the balance is a tap-farm.
+        await this._awardStars(t, -1);
       } catch (err) {
         this._toast(`Could not reopen: ${err.message || err}`);
       }
@@ -658,6 +914,11 @@ class FamilyTasksCard extends HTMLElement {
       icon: "⭐",
       color: this._config.owners[0].color || DEFAULT_COLOR,
       repeat: "",
+      // A new task defaults to the band you are actually in, so adding one at
+      // breakfast lands under Morning without anyone choosing.
+      band: this._currentBand(),
+      stars: 1,
+      claim: false,
     };
 
     const wrap = document.createElement("div");
@@ -708,6 +969,34 @@ class FamilyTasksCard extends HTMLElement {
         </div>
 
         <div class="fld">
+          <span>What part of the day?</span>
+          <div class="pickrow bands">
+            ${BANDS.map(
+              (b) =>
+                `<button class="pick bnd ${b.v === draft.band ? "on" : ""}" data-band="${esc(b.v)}">${b.icon} ${esc(b.label)}</button>`
+            ).join("")}
+          </div>
+        </div>
+
+        <div class="fld">
+          <span>Worth</span>
+          <div class="pickrow stars">
+            ${[0, 1, 2, 3, 5, 10].map(
+              (n) =>
+                `<button class="pick str ${n === draft.stars ? "on" : ""}" data-stars="${n}">${n === 0 ? "no stars" : "⭐".repeat(Math.min(n, 3)) + (n > 3 ? ` ${n}` : "")}</button>`
+            ).join("")}
+          </div>
+        </div>
+
+        <div class="fld">
+          <span>Anyone can take it?</span>
+          <div class="pickrow claims">
+            <button class="pick clm ${draft.claim ? "" : "on"}" data-claim="0">No — assigned</button>
+            <button class="pick clm ${draft.claim ? "on" : ""}" data-claim="1">🙋 Up for grabs</button>
+          </div>
+        </div>
+
+        <div class="fld">
           <span>Colour</span>
           <div class="pickrow colors">
             ${PALETTE_KEYS.map(
@@ -736,6 +1025,9 @@ class FamilyTasksCard extends HTMLElement {
             <button class="btn primary f-save">${existing ? "Save" : "Add"}</button>
           </div>
         </div>
+        ${existing && !existing.parent
+          ? `<button class="btn linky f-addstep">＋ Add a step to this routine</button>`
+          : ""}
         ${existing && existing.repeat
           ? `<button class="btn linky f-stoprep">Stop this task repeating</button>`
           : ""}
@@ -747,7 +1039,23 @@ class FamilyTasksCard extends HTMLElement {
       color: draft.color,
       icon: draft.icon,
       repeat: draft.repeat,
+      band: draft.band,
+      stars: draft.stars,
+      claim: draft.claim,
     };
+
+    // The three single-choice rows behave identically; one helper beats three
+    // near-identical listeners drifting apart.
+    const pickRow = (sel, itemSel, apply) =>
+      q(sel).addEventListener("click", (e) => {
+        const b = e.target.closest(itemSel);
+        if (!b) return;
+        apply(b);
+        wrap.querySelectorAll(itemSel).forEach((x) => x.classList.toggle("on", x === b));
+      });
+    pickRow(".bands", ".bnd", (b) => (state.band = b.dataset.band));
+    pickRow(".stars", ".str", (b) => (state.stars = parseInt(b.dataset.stars, 10)));
+    pickRow(".claims", ".clm", (b) => (state.claim = b.dataset.claim === "1"));
 
     q(".owners").addEventListener("click", (e) => {
       const b = e.target.closest(".owner");
@@ -798,6 +1106,9 @@ class FamilyTasksCard extends HTMLElement {
           color: state.color,
           icon: state.icon || "⭐",
           repeat: state.repeat,
+          band: state.band,
+          stars: state.stars,
+          claim: state.claim,
         });
         close();
       } catch (err) {
@@ -823,6 +1134,12 @@ class FamilyTasksCard extends HTMLElement {
           close();
         });
       }
+      if (!existing.parent) {
+        q(".f-addstep").addEventListener("click", async () => {
+          close();
+          await this._addStep(existing);
+        });
+      }
     }
 
     this.shadowRoot.appendChild(wrap);
@@ -831,7 +1148,19 @@ class FamilyTasksCard extends HTMLElement {
 
   async _save(existing, v) {
     const key = (existing && existing.key) || newKey();
-    const meta = { icon: v.icon, color: v.color, repeat: v.repeat, key };
+    // Carry forward anything the dialog does not manage — `order` from a drag,
+    // `parent` from a routine — instead of silently dropping it on every save.
+    const carried = existing ? { order: existing.meta.order, parent: existing.meta.parent } : {};
+    const meta = {
+      ...carried,
+      icon: v.icon,
+      color: v.color,
+      repeat: v.repeat,
+      when: v.band && v.band !== "anytime" ? v.band : "",
+      stars: v.stars === 1 ? "" : String(v.stars), // 1 is the default; omit it
+      claim: v.claim ? "1" : "",
+      key,
+    };
     const description = joinMeta(v.note, meta);
 
     if (existing) {
@@ -962,6 +1291,222 @@ class FamilyTasksCard extends HTMLElement {
       // Focus lands on Keep it, so a stray Enter is harmless.
       setTimeout(() => wrap.querySelector(".c-cancel").focus(), 30);
     });
+  }
+
+  /**
+   * Add a step to a routine.
+   *
+   * A step is an ordinary task carrying `parent=<the routine's key>`, on the
+   * same list and the same day. Nothing about it is special — it can be ticked,
+   * edited or deleted like any other, and if its parent disappears it simply
+   * becomes a top-level task again rather than being orphaned into invisibility.
+   *
+   * The parent needs a `key` to be pointed at; tasks created before keys were
+   * universal may not have one, so it gets one here.
+   */
+  async _addStep(parent) {
+    let key = parent.key;
+    if (!key) {
+      key = newKey();
+      await this._hass.callService("todo", "update_item", {
+        entity_id: parent.list,
+        item: parent.uid,
+        description: joinMeta(parent.note, { ...parent.meta, key }),
+      });
+    }
+
+    const title = await this._prompt("Add a step", parent.title, "e.g. Brush teeth");
+    if (!title) return;
+    try {
+      await this._hass.callService("todo", "add_item", {
+        entity_id: parent.list,
+        item: title,
+        description: joinMeta("", {
+          icon: "▫️",
+          color: parent.color,
+          parent: key,
+          when: parent.band === "anytime" ? "" : parent.band,
+          stars: "0", // the routine carries the reward, not each step
+          key: newKey(),
+        }),
+        due_date: parent.due || todayYmd(),
+      });
+      await this._fetchAll();
+    } catch (err) {
+      this._toast(`Could not add the step: ${err.message || err}`);
+    }
+  }
+
+  /** A single-field sheet, matching the card rather than window.prompt(). */
+  _prompt(heading, sub, placeholder) {
+    return new Promise((resolve) => {
+      const wrap = document.createElement("div");
+      wrap.className = "modal confirm";
+      wrap.innerHTML = `
+        <style>${FamilyTasksCard.styles}</style>
+        <div class="sheet small">
+          <div class="sheettitle">${esc(heading)}</div>
+          <div class="confirmnote">${esc(sub)}</div>
+          <label class="fld">
+            <input class="p-val" type="text" placeholder="${esc(placeholder)}">
+          </label>
+          <div class="confirmbtns">
+            <button class="btn primary wide p-ok">Add</button>
+            <button class="btn ghost p-cancel">Cancel</button>
+          </div>
+        </div>`;
+      const done = (v) => {
+        wrap.remove();
+        resolve(v);
+      };
+      wrap.querySelector(".p-cancel").addEventListener("click", () => done(null));
+      wrap.querySelector(".p-ok").addEventListener("click", () =>
+        done(wrap.querySelector(".p-val").value.trim() || null)
+      );
+      wrap.querySelector(".p-val").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") done(e.target.value.trim() || null);
+        if (e.key === "Escape") done(null);
+      });
+      wrap.addEventListener("click", (e) => {
+        if (e.target === wrap) done(null);
+      });
+      this.shadowRoot.appendChild(wrap);
+      setTimeout(() => wrap.querySelector(".p-val").focus(), 30);
+    });
+  }
+
+  /** Move a task to another day. */
+  async _reschedule(uid, day) {
+    const t = this._tasks().find((x) => x.uid === uid);
+    if (!t || !day || t.due === day) return;
+    try {
+      await this._hass.callService("todo", "update_item", {
+        entity_id: t.list,
+        item: uid,
+        due_date: day,
+      });
+      await this._fetchAll();
+    } catch (err) {
+      this._toast(`Could not move: ${err.message || err}`);
+    }
+  }
+
+  /**
+   * Drop `uid` immediately before `targetUid` in that day's list.
+   *
+   * Positions are renumbered from scratch in tens. Tens rather than ones so a
+   * future "insert between" has room, and a full renumber rather than a clever
+   * fractional index because the list is a dozen items long and a rewrite that
+   * anyone can read beats an ordering scheme that needs explaining.
+   */
+  async _reorder(uid, targetUid, day) {
+    const all = this._tasks();
+    const moving = all.find((x) => x.uid === uid);
+    if (!moving) return;
+    if (moving.due !== day) await this._reschedule(uid, day);
+
+    const list = this._tasksForDay(day, this._tasks()).filter((t) => !t.parent);
+    const without = list.filter((t) => t.uid !== uid);
+    const at = without.findIndex((t) => t.uid === targetUid);
+    const ordered = without.slice();
+    ordered.splice(at < 0 ? ordered.length : at, 0, all.find((x) => x.uid === uid));
+
+    try {
+      for (let i = 0; i < ordered.length; i++) {
+        const t = ordered[i];
+        const want = (i + 1) * 10;
+        if (t.order === want) continue; // do not rewrite what already agrees
+        await this._hass.callService("todo", "update_item", {
+          entity_id: t.list,
+          item: t.uid,
+          description: joinMeta(t.note, { ...t.meta, order: want }),
+        });
+      }
+      await this._fetchAll();
+    } catch (err) {
+      this._toast(`Could not reorder: ${err.message || err}`);
+    }
+  }
+
+  /** "Mine!" — pick who takes a shared task. */
+  _openClaim(uid) {
+    const t = this._tasks().find((x) => x.uid === uid);
+    if (!t) return;
+    const wrap = document.createElement("div");
+    wrap.className = "modal confirm";
+    wrap.innerHTML = `
+      <style>${FamilyTasksCard.styles}</style>
+      <div class="sheet small">
+        <div class="confirmicon">${iconMarkup(t.icon)}</div>
+        <div class="sheettitle">Who's doing “${esc(t.title)}”?</div>
+        <div class="pickrow owners claimrow">
+          ${this._config.owners
+            .filter((o) => o.list !== t.list)
+            .map((o) => {
+              const p = PALETTE[o.color] || PALETTE[DEFAULT_COLOR];
+              return `<button class="pick owner" data-owner="${esc(o.id)}"
+                        style="--bg:${p.bg};--ink:${p.ink}">
+                        ${iconMarkup(o.avatar || "🙂")}<span>${esc(o.name || o.id)}</span>
+                      </button>`;
+            })
+            .join("")}
+        </div>
+        <button class="btn ghost wide c-cancel">Never mind</button>
+      </div>`;
+    const close = () => wrap.remove();
+    wrap.querySelector(".c-cancel").addEventListener("click", close);
+    wrap.addEventListener("click", (e) => {
+      if (e.target === wrap) close();
+    });
+    wrap.querySelector(".claimrow").addEventListener("click", async (e) => {
+      const b = e.target.closest(".owner");
+      if (!b) return;
+      close();
+      const owner = this._config.owners.find((o) => o.id === b.dataset.owner);
+      // Claiming moves the task to that person's list and drops the flag, so
+      // it stops being offered. todo has no move, hence remove + add.
+      try {
+        await this._hass.callService("todo", "remove_item", {
+          entity_id: t.list,
+          item: t.uid,
+        });
+        await this._hass.callService("todo", "add_item", {
+          entity_id: owner.list,
+          item: t.title,
+          description: joinMeta(t.note, { ...t.meta, claim: "" }),
+          due_date: t.due || todayYmd(),
+        });
+        await this._fetchAll();
+      } catch (err) {
+        this._toast(`Could not claim: ${err.message || err}`);
+      }
+    });
+    this.shadowRoot.appendChild(wrap);
+  }
+
+  /**
+   * Add (or take back) stars for a task.
+   *
+   * The balance is an `input_number` read-modify-written rather than a counter,
+   * because `counter.increment` only ever adds its fixed step and tasks are
+   * worth different amounts. Silent no-op when the helper is absent: stars are
+   * optional, and a household that never installed tasks_rewards.yaml must not
+   * see an error every time a child ticks something.
+   */
+  async _awardStars(t, sign) {
+    if (!t.stars || !this._hass) return;
+    const entity = `input_number.tasks_stars_${t.owner.id}`;
+    const st = this._hass.states[entity];
+    if (!st) return;
+    const next = Math.max(0, (parseFloat(st.state) || 0) + sign * t.stars);
+    try {
+      await this._hass.callService("input_number", "set_value", {
+        entity_id: entity,
+        value: next,
+      });
+    } catch (err) {
+      /* Never let a rewards failure block completing a task. */
+    }
   }
 
   async _delete(t, seriesToo) {
@@ -1180,6 +1725,57 @@ ha-card {
 }
 .tag .pip { width: 8px; height: 8px; border-radius: 50%; background: var(--dot); }
 .tag.lateflag { background: #E4572E; color: #fff; }
+
+/* ── Time-of-day bands ── */
+.band { display: flex; flex-direction: column; gap: 9px; }
+.band + .band { margin-top: 4px; }
+.bandhead {
+  display: flex; align-items: center; gap: 7px;
+  padding: 2px 2px 0; font-size: 13px; font-weight: 800;
+  letter-spacing: .06em; text-transform: uppercase;
+  color: var(--secondary-text-color, #999);
+}
+.bandicon { font-size: 15px; }
+.bandnow {
+  background: #F5D25B; color: #6B5410; border-radius: 999px;
+  padding: 1px 7px; font-size: 10.5px; letter-spacing: .04em;
+}
+.bandcount { margin-left: auto; font-weight: 800; }
+.band.nowband .bandhead { color: var(--primary-text-color, #444); }
+
+/* ── Routine subtasks ── */
+.subs {
+  flex: 1 0 100%; display: flex; flex-direction: column; gap: 5px;
+  margin: 9px 0 0 52px;
+}
+.sub {
+  display: flex; align-items: center; gap: 8px; cursor: pointer;
+  background: rgba(255,255,255,.55); border-radius: 12px; padding: 6px 10px;
+  color: var(--ink);
+}
+.sub .check { width: 26px; height: 26px; border-width: 2px; }
+.sub .check .tick { font-size: 14px; }
+.sub.done .check { background: var(--dot); }
+.sub.done .check .tick { opacity: 1; transform: scale(1); }
+.sub.done .subname { text-decoration: line-through; opacity: .55; }
+.subicon { font-size: 17px; }
+.subname { font-size: 14px; font-weight: 700; overflow-wrap: anywhere; }
+.subprogress { display: flex; align-items: center; gap: 7px; margin-top: 6px; font-size: 11.5px; font-weight: 800; }
+.subbar { flex: 1 1 auto; height: 6px; border-radius: 999px; background: rgba(255,255,255,.7); overflow: hidden; }
+.subbar i { display: block; height: 100%; background: var(--dot); transition: width .35s cubic-bezier(.34,1.56,.64,1); }
+
+/* ── Stars & claim ── */
+.tag.star { background: #FFF4CC; color: #8A6B12; }
+button.tag.claim {
+  border: 0; cursor: pointer; font-family: inherit;
+  background: var(--ink); color: #fff;
+}
+button.tag.claim:hover { filter: brightness(1.15); }
+
+/* ── Drag ── */
+.task.dragging { opacity: .4; transform: scale(.98); }
+.task.dropinto { box-shadow: 0 -4px 0 -1px #7FD3A6, 0 1px 3px rgba(0,0,0,.07); }
+.day.dropday { outline: 3px dashed rgba(127,211,166,.85); outline-offset: -3px; }
 
 /* ── FAB ── */
 .fab {

@@ -1,0 +1,224 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Family tasks — stars, streaks and the late-task alert threshold.
+#
+# SEPARATE FILE ON PURPOSE. `packages/tasks.yaml` already owns top-level
+# `automation:` and `template:` keys, and two of the same top-level key in ONE
+# package file silently discards the earlier block (HA_CONTEXT.md). A second
+# file is the safe way to add more of both.
+#
+# STARS are an `input_number`, not a `counter`, because `counter.increment`
+# only ever adds its configured step. Tasks are worth different numbers of
+# stars — putting shoes away and mowing the lawn cannot be worth the same or
+# the whole scheme stops meaning anything within a week — so the card reads the
+# balance and writes back `current + stars`. That is racy in principle; at
+# family scale, with one wall panel, it is not a real risk.
+#
+# STREAKS are computed nightly. Unlike a due-date rollover (which this system
+# deliberately does NOT do), a missed run here degrades safely: the streak just
+# fails to increment. Nothing is corrupted, so a nightly job is acceptable here
+# where it was not there.
+# ─────────────────────────────────────────────────────────────────────────────
+
+input_number:
+  # ── Star balances ──────────────────────────────────────────────────────────
+  tasks_stars_bruno:
+    name: Stars Bruno
+    icon: mdi:star-circle
+    min: 0
+    max: 99999
+    step: 1
+    mode: box
+  tasks_stars_leticia:
+    name: Stars Leticia
+    icon: mdi:star-circle
+    min: 0
+    max: 99999
+    step: 1
+    mode: box
+  tasks_stars_family:
+    name: Stars Everyone
+    icon: mdi:star-circle
+    min: 0
+    max: 99999
+    step: 1
+    mode: box
+
+  # ── Streaks ────────────────────────────────────────────────────────────────
+  tasks_streak_bruno:
+    name: Streak Bruno
+    icon: mdi:fire
+    min: 0
+    max: 3650
+    step: 1
+    mode: box
+  tasks_streak_leticia:
+    name: Streak Leticia
+    icon: mdi:fire
+    min: 0
+    max: 3650
+    step: 1
+    mode: box
+  tasks_streak_family:
+    name: Streak Everyone
+    icon: mdi:fire
+    min: 0
+    max: 3650
+    step: 1
+    mode: box
+
+  # ── Alerting ───────────────────────────────────────────────────────────────
+  tasks_late_alert_days:
+    name: Alert when a task is this many days late
+    icon: mdi:calendar-alert
+    min: 1
+    max: 30
+    step: 1
+    mode: box
+    # Why not zero: everything due today is "not done yet" for most of the day.
+    # Alerting on that would fire every single morning, and a channel people
+    # mute protects nobody (the same reasoning that keeps critical priority off
+    # by default in critical_alerts.yaml). 1 = "still not done the day after".
+
+input_datetime:
+  # The last date each person cleared everything. Date-only. Durable across
+  # restarts, which a trigger-based template sensor is NOT.
+  tasks_last_cleared_bruno:
+    name: Bruno last cleared
+    has_date: true
+    has_time: false
+  tasks_last_cleared_leticia:
+    name: Leticia last cleared
+    has_date: true
+    has_time: false
+  tasks_last_cleared_family:
+    name: Everyone last cleared
+    has_date: true
+    has_time: false
+
+input_boolean:
+  tasks_streaks_enabled:
+    name: Task streaks
+    icon: mdi:fire
+    # Same reasoning as the recurrence kill switch: something that writes to
+    # helpers on a schedule needs a stop button that is not a git checkout.
+
+automation:
+  # ───────────────────────────────────────────────────────────────────────────
+  # Nightly streak roll-up.
+  #
+  # A day counts as CLEARED for a person if they had at least one task dated
+  # today and none of them are still open. Someone with no tasks at all neither
+  # gains nor loses a streak — a day off is not a failure, and punishing it
+  # would push people to invent chores to protect a number.
+  #
+  # Runs at 23:55 local, with a restart trigger so an evening reboot does not
+  # silently skip the day. mode: queued — `single` DROPS a concurrent trigger
+  # rather than queueing it.
+  # ───────────────────────────────────────────────────────────────────────────
+  - id: tasks_streak_rollup
+    alias: "Tasks: nightly streak roll-up"
+    description: >-
+      At 23:55 marks each person's day cleared or not: increments their streak
+      if they finished everything dated today and their last cleared day was
+      yesterday, starts a new streak at 1 if the chain was broken, and zeroes it
+      if they had tasks and left some open. A person with no tasks today is left
+      untouched.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: time
+        at: "23:55:00"
+      - trigger: homeassistant
+        event: start
+    conditions:
+      - condition: state
+        entity_id: input_boolean.tasks_streaks_enabled
+        state: "on"
+      # On a restart trigger, only run if it is actually late evening —
+      # otherwise a lunchtime reboot would judge a day that is half over.
+      - condition: template
+        value_template: "{{ now().hour == 23 }}"
+    actions:
+      - action: todo.get_items
+        target:
+          entity_id: &task_lists
+            - todo.tasks_bruno
+            - todo.tasks_leticia
+            - todo.tasks_family
+        data:
+          status: needs_action
+        response_variable: open_result
+      - action: todo.get_items
+        target:
+          entity_id: *task_lists
+        data:
+          status: completed
+        response_variable: done_result
+
+      - variables:
+          today: "{{ now().strftime('%Y-%m-%d') }}"
+          yesterday: "{{ (now() - timedelta(days=1)).strftime('%Y-%m-%d') }}"
+          people: >-
+            {{ [
+                 {'list':'todo.tasks_bruno',   'streak':'input_number.tasks_streak_bruno',
+                  'last':'input_datetime.tasks_last_cleared_bruno'},
+                 {'list':'todo.tasks_leticia', 'streak':'input_number.tasks_streak_leticia',
+                  'last':'input_datetime.tasks_last_cleared_leticia'},
+                 {'list':'todo.tasks_family',  'streak':'input_number.tasks_streak_family',
+                  'last':'input_datetime.tasks_last_cleared_family'}
+               ] }}
+
+      - repeat:
+          for_each: "{{ people }}"
+          sequence:
+            - variables:
+                p: "{{ repeat.item }}"
+                # Anything still open and dated today or earlier.
+                open_today: >-
+                  {{ open_result[repeat.item.list]['items']
+                     | selectattr('due', 'defined')
+                     | selectattr('due', 'le', today) | list | count }}
+                # Did they have anything dated today at all, done or not?
+                had_today: >-
+                  {{ (open_result[repeat.item.list]['items']
+                        | selectattr('due', 'defined')
+                        | selectattr('due', 'eq', today) | list | count)
+                     + (done_result[repeat.item.list]['items']
+                        | selectattr('due', 'defined')
+                        | selectattr('due', 'eq', today) | list | count) }}
+                last_cleared: "{{ states(repeat.item.last) }}"
+                streak_now: "{{ states(repeat.item.streak) | int(0) }}"
+
+            - choose:
+                # Nothing on today's plate — leave everything alone.
+                - conditions: "{{ had_today | int == 0 }}"
+                  sequence: []
+
+                # Cleared it.
+                - conditions: "{{ open_today | int == 0 }}"
+                  sequence:
+                    - action: input_number.set_value
+                      target:
+                        entity_id: "{{ p.streak }}"
+                      data:
+                        # Continuing yesterday's chain extends it; anything else
+                        # is a fresh streak of one, including a repeat run on a
+                        # day already counted (which must not double-count).
+                        value: >-
+                          {% if last_cleared == today %}{{ streak_now | int }}
+                          {% elif last_cleared == yesterday %}{{ (streak_now | int) + 1 }}
+                          {% else %}1{% endif %}
+                    - action: input_datetime.set_datetime
+                      target:
+                        entity_id: "{{ p.last }}"
+                      data:
+                        date: "{{ today }}"
+
+                # Had tasks, left some open.
+                - conditions: "{{ open_today | int > 0 }}"
+                  sequence:
+                    - action: input_number.set_value
+                      target:
+                        entity_id: "{{ p.streak }}"
+                      data:
+                        value: 0

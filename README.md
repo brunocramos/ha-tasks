@@ -28,15 +28,28 @@ This is the same idea, running locally, on hardware you already own.
 - **Celebrations** — confetti per task, a full-board party when a day is cleared.
 - **A delete confirmation**, because a wall panel at child height is one stray
   finger away from losing a task.
+- **Time-of-day bands** — Morning / Afternoon / Evening, with "now" highlighted.
+  The single most useful thing for a child who cannot read a clock. Bands only
+  appear once something is banded, so a simple board stays simple.
+- **Routines** — a task can hold ordered steps, drawn nested with a progress bar.
+- **Rotating chores** — `rotate=` on a series rings it through people, so
+  "whose turn is the dishwasher" answers itself.
+- **Claimable tasks** — put work on a shared list marked 🙋 and let someone take it.
+- **Stars** — per task, not flat, and taken back if you un-tick.
+- **Streaks** — consecutive days cleared, per person.
+- **Late-task alerts** through the critical-alerts engine (optional).
+- **Drag to reschedule and reorder** on desktop.
 - **Responsive.** Verified at 390 px; the week view stacks rather than hiding
   days behind a horizontal scroll nobody discovers.
 
 ## What it deliberately does not do
 
-- **No notifications yet.** The counter sensors expose `overdue` and
-  `overdue_titles` precisely so you can build them.
-- **No points, stars or rewards.** See [Ideas](#ideas-not-yet-built).
+- **No reward catalogue.** Stars accumulate; what they buy is between you and
+  the child.
 - **No cloud, no account, no subscription.**
+- **Drag is desktop-only.** It uses HTML5 drag-and-drop, which iOS Safari will
+  not start from a plain touch. Everything drag does is also reachable from the
+  edit sheet, so the board is never drag-only.
 
 ---
 
@@ -55,6 +68,20 @@ in a trailing metadata line on `description`:
 Two minutes, top and bottom
 ::icon=🪥;color=mint;repeat=daily;key=a1b2c3
 ```
+
+| Key | On | Meaning |
+|---|---|---|
+| `icon` | both | Emoji or `mdi:*` |
+| `color` | both | Palette name |
+| `repeat` | both | Repeat rule |
+| `key` | both | Series / parent identity |
+| `when` | task | `morning`, `afternoon`, `evening` (blank = anytime) |
+| `stars` | task | Reward; blank means 1 |
+| `claim` | task | `1` = anyone can take it |
+| `order` | task | Manual position, renumbered in tens |
+| `parent` | task | The `key` of the routine this is a step of |
+| `owner` | template | Which list to materialise into |
+| `rotate` | template | Comma-separated lists to ring through |
 
 The card parses that line off and hides it; the native To-do panel shows it raw.
 That is the honest cost of not shipping a custom integration, and it buys a
@@ -112,6 +139,20 @@ Then **turn on `input_boolean.tasks_recurrence_enabled`** — a brand-new
 `initial:` on purpose: a kill switch that silently re-arms itself on every
 restart is not a kill switch.
 
+### 3b. Optional: stars, streaks and late alerts
+
+Copy `packages/family_tasks_rewards.yaml` too, edit the names to match your
+household, and turn on `input_boolean.tasks_streaks_enabled`. Star balances live
+in `input_number.tasks_stars_<person>`, streaks in
+`input_number.tasks_streak_<person>`. Without this file the card simply does not
+award stars — no errors.
+
+For late alerts, this pairs with
+[ha-critical-alerts](https://github.com/brunocramos/ha-critical-alerts); the
+alert block is in `docs/late-alert.jinja`. It thresholds on how late the *worst*
+task is rather than how many are late, because "six things are due today" is an
+ordinary Tuesday and would fire every morning.
+
 ### 4. Add the card
 
 ```yaml
@@ -145,6 +186,7 @@ owners:
 | `default_view` | `day` | `day` or `week` |
 | `recurring_list` | — | **Required.** The templates list |
 | `owners` | — | **Required.** `id`, `name`, `list`, `color`, `avatar` |
+| `first_weekday` | `auto` | `auto` follows HA's locale; or name a day |
 
 **Palette:** `blush` `peach` `butter` `mint` `sage` `sky` `lilac` `rose` `sand`
 `aqua`.
@@ -200,15 +242,14 @@ aggressively; bump `?v=` on the resource URL if it will not budge.
 
 Ranked roughly by value over effort. PRs welcome.
 
-1. **Late-task notifications** — the sensors are already shaped for it.
-2. **Stars and a reward ledger** — the biggest thing Skylight and Cozi have that
-   this does not, and the main reason children engage.
-3. **Streaks** — "🔥 6 days running" per person.
-4. **Photo-proof completion.**
-5. **Drag to reschedule** in week view.
-6. **Sound on completion** through a media player.
-7. **Subtasks / routines** — "Get ready for bed" as an ordered checklist.
-8. **Kiosk-safe mode** — destructive controls behind a PIN.
+1. **A reward catalogue** — spend stars on things, with a redemption log.
+2. **Touch drag** — the HTML5 path does not fire on iOS; a pointer-event
+   fallback would need a long-press threshold so it does not fight scrolling.
+3. **Photo-proof completion.**
+4. **Sound on completion** through a media player, or in-card on tap.
+5. **Kiosk-safe mode** — destructive controls behind a PIN. UI-only: Lovelace
+   has no per-card auth, so treat it as a speed bump, not security.
+6. **Per-person presence** — dim a chip when that person is away.
 
 ## Licence
 
