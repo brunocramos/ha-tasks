@@ -25,24 +25,30 @@
  *    previous day west of Greenwich, which is exactly where this house is.
  */
 
-const CARD_VERSION = "1.4.0";
+const CARD_VERSION = "1.5.0";
 
 /* ── Pastel palette ────────────────────────────────────────────────────────
  * Chosen to stay legible on the wall iPad at reduced brightness: the tile
  * background is the pastel, the text is the deep variant of the same hue, so
  * contrast survives dimming (a pastel-on-white label does not).
  */
+/* Each colour carries a full DARK pair, not just a dimmed version of the light
+ * one. Dimming a pastel gives you a slightly grubby pastel — still a light tile
+ * glowing on a dark page, which is what makes a dark theme tiring to look at.
+ * `nbg` is a genuinely dark tint of the same hue and `nink` a light one, so the
+ * tile inverts while staying recognisably "the mint one". `dot` is shared: it
+ * reads as an accent against both. */
 const PALETTE = {
-  blush:  { bg: "#FFE1E6", ink: "#9B3B52", dot: "#F5A3B4" },
-  peach:  { bg: "#FFE7D3", ink: "#9C5527", dot: "#FBB683" },
-  butter: { bg: "#FFF4CC", ink: "#8A6B12", dot: "#F5D25B" },
-  mint:   { bg: "#D8F5E3", ink: "#256B49", dot: "#7FD3A6" },
-  sage:   { bg: "#E4EEDA", ink: "#4C6635", dot: "#A9C88E" },
-  sky:    { bg: "#D9ECFB", ink: "#245C86", dot: "#84C0E8" },
-  lilac:  { bg: "#E9E1FA", ink: "#553C8B", dot: "#B5A0E6" },
-  rose:   { bg: "#FADCEF", ink: "#8C3670", dot: "#EFA4D4" },
-  sand:   { bg: "#F0E6D8", ink: "#71583A", dot: "#CBB08A" },
-  aqua:   { bg: "#D5F2F2", ink: "#1F6A6A", dot: "#7FD6D6" },
+  blush:  { bg: "#FFE1E6", ink: "#9B3B52", dot: "#F5A3B4", nbg: "#43222B", nink: "#FFD1DA" },
+  peach:  { bg: "#FFE7D3", ink: "#9C5527", dot: "#FBB683", nbg: "#452A19", nink: "#FFDABC" },
+  butter: { bg: "#FFF4CC", ink: "#8A6B12", dot: "#F5D25B", nbg: "#3F3313", nink: "#FFECB3" },
+  mint:   { bg: "#D8F5E3", ink: "#256B49", dot: "#7FD3A6", nbg: "#193A2A", nink: "#C2EED2" },
+  sage:   { bg: "#E4EEDA", ink: "#4C6635", dot: "#A9C88E", nbg: "#2E3B26", nink: "#D9E8CA" },
+  sky:    { bg: "#D9ECFB", ink: "#245C86", dot: "#84C0E8", nbg: "#183044", nink: "#CBE4F8" },
+  lilac:  { bg: "#E9E1FA", ink: "#553C8B", dot: "#B5A0E6", nbg: "#2E2343", nink: "#DBCFF5" },
+  rose:   { bg: "#FADCEF", ink: "#8C3670", dot: "#EFA4D4", nbg: "#3F1E35", nink: "#F6CFEA" },
+  sand:   { bg: "#F0E6D8", ink: "#71583A", dot: "#CBB08A", nbg: "#382D21", nink: "#E8DAC7" },
+  aqua:   { bg: "#D5F2F2", ink: "#1F6A6A", dot: "#7FD6D6", nbg: "#143A39", nink: "#C2ECEC" },
 };
 const PALETTE_KEYS = Object.keys(PALETTE);
 const DEFAULT_COLOR = "sky";
@@ -217,6 +223,16 @@ function newKey() {
   return Math.random().toString(36).slice(2, 8);
 }
 
+/**
+ * Inline custom properties for a tinted element.
+ *
+ * Emits BOTH pairs and lets CSS choose, rather than picking in JavaScript:
+ * that way switching to night mode is a class on the card and every tile
+ * re-colours instantly, with no re-render and nothing to keep in sync.
+ */
+const tint = (p) =>
+  `--bg:${p.bg};--ink:${p.ink};--dot:${p.dot};--bg-d:${p.nbg || p.bg};--ink-d:${p.nink || p.ink}`;
+
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -389,8 +405,11 @@ class FamilyTasksCard extends HTMLElement {
   }
 
   _applyTheme() {
-    const card = this.shadowRoot.querySelector("ha-card");
-    if (card) card.classList.toggle("night", this._isNight());
+    // The class goes on the HOST, not on ha-card: the colour tokens live in
+    // :host so that modals — appended as siblings of ha-card in the shadow
+    // root — inherit them. Putting it on ha-card left every dialog with an
+    // undefined --surface, i.e. no background and unstyled text.
+    this.classList.toggle("night", this._isNight());
     // In auto mode the board must cross over on its own — nobody reopens a wall
     // panel at sunset. Checked once a minute; cheap, and only re-renders on a change.
     if (this._themeTimer) clearInterval(this._themeTimer);
@@ -398,8 +417,7 @@ class FamilyTasksCard extends HTMLElement {
       const want = this._isNight();
       if (want !== this._wasNight) {
         this._wasNight = want;
-        const c = this.shadowRoot.querySelector("ha-card");
-        if (c) c.classList.toggle("night", want);
+        this.classList.toggle("night", want);
       }
     }, 60000);
     this._wasNight = this._isNight();
@@ -985,7 +1003,7 @@ class FamilyTasksCard extends HTMLElement {
         return `
           <button class="chip ${on ? "on" : ""} ${n === 0 ? "clear" : ""}"
                   data-owner="${esc(o.id)}"
-                  style="--bg:${p.bg};--ink:${p.ink};--dot:${p.dot}">
+                  style="${tint(p)}">
             <span class="ava">${iconMarkup(o.avatar || "🙂")}</span>
             <span class="who">${esc(o.name || o.id)}</span>
             <span class="count">${n === 0 ? "✓" : n}</span>
@@ -1118,7 +1136,7 @@ class FamilyTasksCard extends HTMLElement {
     return `
       <article class="task ${t.done ? "done" : ""} ${lateBy ? "late" : ""} ${this._busy.has(t.uid) ? "busy" : ""}"
                data-uid="${esc(t.uid)}" data-day="${esc(day)}"
-               style="--bg:${p.bg};--ink:${p.ink};--dot:${p.dot}">
+               style="${tint(p)}">
         <button class="check" aria-label="${t.done ? "Mark not done" : "Mark done"}">
           <span class="tick">✓</span>
         </button>
@@ -1259,6 +1277,21 @@ class FamilyTasksCard extends HTMLElement {
       <div class="note quiet">
         The ☀️/🌙 button in the top bar is a manual override — tapping it switches
         to Always light or Always dark. Come back here to return to the clock.
+      </div>
+
+      <div class="chartwrap">
+        <div class="charttitle">Stars</div>
+        <p class="hint">A star balance is a running total, so it can drift out of
+           step with reality — deleting an already-completed task used to leave
+           its stars behind. This recounts every balance from the tasks that
+           are actually still on the lists.</p>
+        <div class="recalcrow">
+          <button class="btn ghost f-recalc">Recalculate star balances</button>
+          <span class="recalcnote"></span>
+        </div>
+        <p class="hint">Spent stars are not recorded anywhere, so if you are
+           redeeming rewards this will undo those deductions. Only worth running
+           if a balance looks wrong.</p>
       </div>`;
   }
 
@@ -1289,6 +1322,53 @@ class FamilyTasksCard extends HTMLElement {
       if (d) d.addEventListener("change", (e) => this._savePrefs({ dayStart: Number(e.target.value) }));
       if (n) n.addEventListener("change", (e) => this._savePrefs({ nightStart: Number(e.target.value) }));
     }
+
+    const recalc = panel.querySelector(".f-recalc");
+    if (recalc) {
+      recalc.addEventListener("click", async () => {
+        recalc.disabled = true;
+        const note = panel.querySelector(".recalcnote");
+        const changes = await this._recalcStars();
+        recalc.disabled = false;
+        note.textContent = changes.length
+          ? changes.map((c) => `${c.name}: ${c.was} → ${c.now}`).join(" · ")
+          : "Every balance already matched.";
+      });
+    }
+  }
+
+  /**
+   * Recount each balance from the completed tasks still on the lists.
+   *
+   * The store keeps no ledger — a balance is just a number that was incremented
+   * — so this is the only way to repair drift, and it is why it is a deliberate
+   * button rather than something that runs quietly: it cannot tell a star that
+   * was spent on a reward from one that leaked, and it would silently refund
+   * the former. Returns what it changed so the UI can say so.
+   */
+  async _recalcStars() {
+    const all = this._tasks();
+    const changed = [];
+    for (const o of this._config.owners) {
+      const entity = `input_number.tasks_stars_${o.id}`;
+      const st = this._hass.states[entity];
+      if (!st) continue;
+      const earned = all
+        .filter((t) => t.owner.id === o.id && t.done)
+        .reduce((n, t) => n + (t.stars || 0), 0);
+      const was = Math.round(parseFloat(st.state) || 0);
+      if (was === earned) continue;
+      try {
+        await this._hass.callService("input_number", "set_value", {
+          entity_id: entity,
+          value: earned,
+        });
+        changed.push({ name: o.name || o.id, was, now: earned });
+      } catch (e) {
+        this._toast(`Could not update ${o.name || o.id}'s stars.`);
+      }
+    }
+    return changed;
   }
 
   /* ── Scoreboard ─────────────────────────────────────────────────────────
@@ -1343,7 +1423,7 @@ class FamilyTasksCard extends HTMLElement {
             const lead = installed && r.stars === best && best > 0;
             return `
               <div class="scorecard ${lead ? "lead" : ""}"
-                   style="--bg:${p.bg};--ink:${p.ink};--dot:${p.dot}">
+                   style="${tint(p)}">
                 ${lead ? `<div class="crown">👑</div>` : ""}
                 <div class="scoreava">${iconMarkup(r.o.avatar || "🙂")}</div>
                 <div class="scorename">${esc(r.o.name || r.o.id)}</div>
@@ -1637,7 +1717,7 @@ class FamilyTasksCard extends HTMLElement {
                 const p = PALETTE[o.color] || PALETTE[DEFAULT_COLOR];
                 const on = !draft.claim && o.id === draft.owner.id;
                 return `<button class="pick owner ${on ? "on" : ""}"
-                          data-owner="${esc(o.id)}" style="--bg:${p.bg};--ink:${p.ink}">
+                          data-owner="${esc(o.id)}" style="${tint(p)}">
                           ${iconMarkup(o.avatar || "🙂")}<span>${esc(o.name || o.id)}</span>
                         </button>`;
               })
@@ -2145,7 +2225,7 @@ class FamilyTasksCard extends HTMLElement {
             .map((o) => {
               const p = PALETTE[o.color] || PALETTE[DEFAULT_COLOR];
               return `<button class="pick owner" data-owner="${esc(o.id)}"
-                        style="--bg:${p.bg};--ink:${p.ink}">
+                        style="${tint(p)}">
                         ${iconMarkup(o.avatar || "🙂")}<span>${esc(o.name || o.id)}</span>
                       </button>`;
             })
@@ -2210,6 +2290,20 @@ class FamilyTasksCard extends HTMLElement {
   }
 
   async _delete(t, seriesToo) {
+    // Stars are awarded on completion, so deleting an ALREADY-COMPLETED task
+    // would leave its stars in the balance forever — points for work that no
+    // longer exists. Refund first: after the item is gone there is nothing left
+    // to read the star value from.
+    if (t.done) await this._awardStars(t, -1);
+
+    // A routine's steps are separate items; removing only the parent would
+    // strand them as orphan top-level tasks on the board.
+    const steps = t.key ? this._tasks().filter((x) => x.parent === t.key) : [];
+    for (const s of steps) {
+      if (s.done) await this._awardStars(s, -1);
+      await this._hass.callService("todo", "remove_item", { entity_id: s.list, item: s.uid });
+    }
+
     await this._hass.callService("todo", "remove_item", { entity_id: t.list, item: t.uid });
     if (seriesToo) await this._removeTemplate(t.key);
     await this._fetchAll();
@@ -2318,48 +2412,83 @@ FamilyTasksCard.styles = `
  * Measured, not estimated: tools/check_card_contrast.mjs checks all 17 pairs
  * (both inks on both backgrounds, plus every pastel tile ink) against AA.
  */
-ha-card {
+:host {
   --ink1: #2B2621;
   --ink2: #6B6158;
   --surface: #ffffff;
   --surface2: rgba(0,0,0,.05);
   --hair: rgba(0,0,0,.08);
   --barbg: rgba(253,251,247,.82);
-  --tile-a: 1;
 }
-ha-card.night {
+:host(.night) {
   --ink1: #EDEAE5;
   --ink2: #A8A29B;
   --surface: #212630;
   --surface2: rgba(255,255,255,.07);
   --hair: rgba(255,255,255,.10);
   --barbg: rgba(23,26,33,.85);
-  /* Pastels are the whole personality of this board, so night mode keeps them
-     and dims them rather than replacing them with grey. 0.82 is where the tile
-     text (which is the pastel's own deep ink) still clears 4.5:1. */
-  --tile-a: .82;
   color-scheme: dark;
+}
+:host(.night) ha-card {
   background:
     radial-gradient(ellipse 70% 55% at 8% 0%,    rgba(92,70,86,0.55), transparent 62%),
     radial-gradient(ellipse 65% 50% at 95% 8%,   rgba(52,74,102,0.55), transparent 62%),
     radial-gradient(ellipse 80% 50% at 50% 102%, rgba(50,86,74,0.45), transparent 62%),
     linear-gradient(165deg, #1C202A 0%, #171A21 55%, #14171D 100%) !important;
 }
-ha-card.night .task,
-ha-card.night .scorecard { filter: saturate(.85) brightness(.92); opacity: var(--tile-a); }
-ha-card.night .stat,
-ha-card.night .chartwrap,
-ha-card.night .sheet { background: var(--surface); color: var(--ink1); }
-ha-card.night .fld input,
-ha-card.night .fld select { background: #2B313D; color: var(--ink1); border-color: rgba(255,255,255,.14); }
-ha-card.night .pick { background: rgba(255,255,255,.08); color: var(--ink1); }
-ha-card.night .pick.on { background: #2B313D; }
-ha-card.night .btn.ghost { background: rgba(255,255,255,.10); color: var(--ink1); }
-ha-card.night .note.quiet { background: rgba(255,255,255,.05); color: var(--ink2); }
-ha-card.night .bar.open { background: #4A515C; }
-ha-card.night .sw.open { background: #4A515C; }
-ha-card.night .sub { background: rgba(0,0,0,.22); }
-ha-card.night .tag { background: rgba(255,255,255,.55); }
+/* Tiles genuinely invert: a dark tint of their own hue with light text, rather
+ * than a dimmed pastel still glowing on a dark page. One class, no re-render —
+ * every tinted element already carries both pairs. */
+:host(.night) .task,
+:host(.night) .scorecard,
+:host(.night) .chip,
+:host(.night) .pick.owner { --bg: var(--bg-d); --ink: var(--ink-d); }
+:host(.night) .task { box-shadow: 0 1px 3px rgba(0,0,0,.45); }
+:host(.night) .task:hover { box-shadow: 0 4px 14px rgba(0,0,0,.55); }
+:host(.night) .scorecard { box-shadow: 0 2px 10px rgba(0,0,0,.45); }
+/* White-ish overlays inside a tile have to become dark overlays, or they are
+ * bright patches on an otherwise dark tile. */
+:host(.night) .tag,
+:host(.night) .chip .count,
+:host(.night) .bit,
+:host(.night) .check { background: rgba(0,0,0,.30); }
+:host(.night) .task.done .check { background: var(--dot); }
+:host(.night) .sub { background: rgba(0,0,0,.28); }
+:host(.night) .subbar { background: rgba(0,0,0,.35); }
+:host(.night) .tag.who.grabs { background: rgba(0,0,0,.25); }
+:host(.night) .tag.star { background: rgba(245,210,91,.20); color: #F5D25B; }
+:host(.night) .day { background: rgba(255,255,255,.045); }
+:host(.night) .day.istoday { background: rgba(245,210,91,.10); box-shadow: inset 0 0 0 2px rgba(245,210,91,.35); }
+:host(.night) .day.alldone { background: rgba(127,211,166,.10); box-shadow: inset 0 0 0 2px rgba(127,211,166,.35); }
+:host(.night) .dayadd { border-color: rgba(255,255,255,.16); }
+:host(.night) .dayadd:hover { border-color: rgba(255,255,255,.34); color: var(--ink1); }
+
+/* ── Dialogs in the dark ──
+ * These live OUTSIDE ha-card (appended to the shadow root), which is exactly
+ * why the tokens above are declared on :host. Anything here that still names a
+ * literal light colour has to be answered, or it stays a bright patch. */
+:host(.night) .modal { background: rgba(0,0,0,.62); }
+:host(.night) .sheet { box-shadow: 0 20px 60px rgba(0,0,0,.65); }
+:host(.night) .chip-step { background: rgba(255,255,255,.09); }
+:host(.night) .chip-step.new { background: rgba(127,211,166,.22); color: #C2EED2; }
+:host(.night) .chip-step b { background: rgba(255,255,255,.16); }
+:host(.night) .btn.danger { background: rgba(228,87,46,.22); color: #FFB4A0; }
+:host(.night) .confirmbtns .btn.danger:hover { background: rgba(228,87,46,.38); }
+:host(.night) .pick.owner.grabs { background: rgba(255,255,255,.06); color: var(--ink2); border-color: rgba(255,255,255,.18); }
+:host(.night) .pick.owner.grabs.on { border-color: #7FD3A6; }
+:host(.night) .note { background: rgba(245,210,91,.13); color: #F2DFA6; }
+:host(.night) .toast { background: #8E3418; }
+:host(.night) .stat,
+:host(.night) .chartwrap,
+:host(.night) .sheet { background: var(--surface); color: var(--ink1); }
+:host(.night) .fld input,
+:host(.night) .fld select { background: #2B313D; color: var(--ink1); border-color: rgba(255,255,255,.14); }
+:host(.night) .pick { background: rgba(255,255,255,.08); color: var(--ink1); }
+:host(.night) .pick.on { background: #2B313D; }
+:host(.night) .btn.ghost { background: rgba(255,255,255,.10); color: var(--ink1); }
+:host(.night) .note.quiet { background: rgba(255,255,255,.05); color: var(--ink2); }
+:host(.night) .bar.open { background: #4A515C; }
+:host(.night) .sw.open { background: #4A515C; }
 
 ha-card {
   position: relative;
@@ -2472,8 +2601,8 @@ ha-card {
 .ptable td { padding: 9px 0; border-top: 1px solid var(--hair); font-weight: 700; color: var(--ink1); }
 .ptable td:first-child { display: flex; align-items: center; gap: 7px; }
 .ptable td.bad { color: #C4441F; }
-ha-card.night .ptable td.bad, ha-card.night .stat.bad b { color: #FF8A66; }
-ha-card.night .stat.good b { color: #7FD3A6; }
+:host(.night) .ptable td.bad, :host(.night) .stat.bad b { color: #FF8A66; }
+:host(.night) .stat.good b { color: #7FD3A6; }
 
 /* ── Top-bar nav & theme button ── */
 .navbtns { display: flex; gap: 6px; }
@@ -2505,6 +2634,9 @@ ha-card.night .stat.good b { color: #7FD3A6; }
 }
 .autotimes .hint { flex: 1 0 100%; margin: 4px 0 0; font-size: 13px; line-height: 1.5; color: var(--ink2); }
 .pick.mde { padding: 10px 15px; }
+.chartwrap .hint { margin: 0 0 10px; font-size: 13px; line-height: 1.5; color: var(--ink2); }
+.recalcrow { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.recalcnote { font-size: 13px; font-weight: 700; color: var(--ink2); }
 
 /* ── Header ── */
 .head { display: flex; flex-direction: column; gap: 10px; }
@@ -2514,17 +2646,17 @@ ha-card.night .stat.good b { color: #7FD3A6; }
   font-size: 26px; font-weight: 800; letter-spacing: -0.4px;
   color: var(--ink1);
 }
-.views { display: flex; background: rgba(0,0,0,.05); border-radius: 999px; padding: 3px; }
+.views { display: flex; background: var(--surface2); border-radius: 999px; padding: 3px; }
 .viewbtn {
   border: 0; background: transparent; cursor: pointer;
   padding: 7px 16px; border-radius: 999px;
   font-size: 15px; font-weight: 700; color: var(--ink2);
 }
-.viewbtn.on { background: #fff; color: var(--ink1); box-shadow: 0 1px 4px rgba(0,0,0,.12); }
+.viewbtn.on { background: var(--surface); color: var(--ink1); box-shadow: 0 1px 4px rgba(0,0,0,.22); }
 
 .navrow { display: flex; align-items: center; gap: 8px; }
 .nav {
-  border: 0; cursor: pointer; background: rgba(0,0,0,.05);
+  border: 0; cursor: pointer; background: var(--surface2);
   width: 38px; height: 38px; border-radius: 50%;
   font-size: 22px; line-height: 1; color: var(--ink1);
 }
@@ -2549,7 +2681,7 @@ ha-card.night .stat.good b { color: #7FD3A6; }
 .chip .count {
   min-width: 24px; height: 24px; padding: 0 6px;
   display: inline-flex; align-items: center; justify-content: center;
-  background: #fff; border-radius: 999px; font-size: 14px; font-weight: 800;
+  background: var(--surface); border-radius: 999px; font-size: 14px; font-weight: 800;
 }
 .chip.clear .count { background: rgba(255,255,255,.7); }
 
@@ -2558,7 +2690,7 @@ ha-card.night .stat.good b { color: #7FD3A6; }
 .board.week { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
 
 .day {
-  background: rgba(0,0,0,.028);
+  background: rgba(0,0,0,.035);
   border-radius: 20px; padding: 12px;
   display: flex; flex-direction: column; gap: 9px;
 }
@@ -2571,7 +2703,7 @@ ha-card.night .stat.good b { color: #7FD3A6; }
 .empty { padding: 14px 4px; font-size: 14px; color: var(--ink2); text-align: center; }
 
 .dayadd {
-  border: 2px dashed rgba(0,0,0,.14); background: transparent; cursor: pointer;
+  border: 2px dashed rgba(0,0,0,.16); background: transparent; cursor: pointer;
   border-radius: 14px; padding: 9px; font-size: 14px; font-weight: 700;
   color: var(--ink2);
 }

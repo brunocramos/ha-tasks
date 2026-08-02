@@ -22,6 +22,18 @@ const checks = [
   ["tile ink: sage",              "#4C6635", "#E4EEDA", 4.5],
   ["tile ink: lilac",             "#553C8B", "#E9E1FA", 4.5],
   ["tile ink: rose",              "#8C3670", "#FADCEF", 4.5],
+  ["night tile: blush",           "#FFD1DA", "#43222B", 4.5],
+  ["night tile: peach",           "#FFDABC", "#452A19", 4.5],
+  ["night tile: butter",          "#FFECB3", "#3F3313", 4.5],
+  ["night tile: mint",            "#C2EED2", "#193A2A", 4.5],
+  ["night tile: sage",            "#D9E8CA", "#2E3B26", 4.5],
+  ["night tile: sky",             "#CBE4F8", "#183044", 4.5],
+  ["night tile: lilac",           "#DBCFF5", "#2E2343", 4.5],
+  ["night tile: rose",            "#F6CFEA", "#3F1E35", 4.5],
+  ["night tile: sand",            "#E8DAC7", "#382D21", 4.5],
+  ["night tile: aqua",            "#C2ECEC", "#143A39", 4.5],
+  ["night day/week pill",         "#EDEAE5", "#212630", 4.5],
+  ["night tile on page bg",       "#193A2A", "#171A21", 1.05],
 ];
 let bad=0;
 for (const [name, fg, bg, min] of checks) {
