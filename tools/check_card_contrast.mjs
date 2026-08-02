@@ -34,6 +34,14 @@ const checks = [
   ["night tile: aqua",            "#C2ECEC", "#143A39", 4.5],
   ["night day/week pill",         "#EDEAE5", "#212630", 4.5],
   ["night tile on page bg",       "#193A2A", "#171A21", 1.05],
+  ["night sheet title",           "#EDEAE5", "#212630", 4.5],
+  ["night sheet label",           "#A8A29B", "#212630", 4.5],
+  ["night sheet input text",      "#EDEAE5", "#2B313D", 4.5],
+  ["night step chip",             "#EDEAE5", "#2A2F39", 4.5],
+  ["night danger button",         "#FFB4A0", "#2F2A2C", 4.5],
+  ["night note text",             "#F2DFA6", "#2A2A26", 4.5],
+  ["light sheet title",           "#2B2621", "#ffffff", 4.5],
+  ["light sheet label",           "#6B6158", "#ffffff", 4.5],
 ];
 let bad=0;
 for (const [name, fg, bg, min] of checks) {

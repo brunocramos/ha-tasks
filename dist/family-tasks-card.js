@@ -2478,6 +2478,11 @@ FamilyTasksCard.styles = `
 :host(.night) .pick.owner.grabs.on { border-color: #7FD3A6; }
 :host(.night) .note { background: rgba(245,210,91,.13); color: #F2DFA6; }
 :host(.night) .toast { background: #8E3418; }
+/* A translucent-white pill sits on a now-dark chip; and the celebration text
+   was dark green with a white shadow, which inverts to mud on a dark page.
+   (.fab and .btn.primary set their own background, so they are fine as-is.) */
+:host(.night) .chip.clear .count { background: rgba(0,0,0,.22); }
+:host(.night) .banner { color: #9FE8C2; text-shadow: 0 3px 0 rgba(0,0,0,.55), 0 6px 20px rgba(0,0,0,.6); }
 :host(.night) .stat,
 :host(.night) .chartwrap,
 :host(.night) .sheet { background: var(--surface); color: var(--ink1); }
