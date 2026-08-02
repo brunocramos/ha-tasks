@@ -25,7 +25,7 @@
  *    previous day west of Greenwich, which is exactly where this house is.
  */
 
-const CARD_VERSION = "1.5.0";
+const CARD_VERSION = "1.6.0";
 
 /* ── Pastel palette ────────────────────────────────────────────────────────
  * Chosen to stay legible on the wall iPad at reduced brightness: the tile
@@ -226,12 +226,18 @@ function newKey() {
 /**
  * Inline custom properties for a tinted element.
  *
- * Emits BOTH pairs and lets CSS choose, rather than picking in JavaScript:
- * that way switching to night mode is a class on the card and every tile
- * re-colours instantly, with no re-render and nothing to keep in sync.
+ * Emits both pairs and lets CSS choose, so switching mode is one class on the
+ * host: no re-render, nothing to keep in sync.
+ *
+ * CRITICALLY it does NOT emit --bg or --ink. An inline custom-property
+ * declaration beats every stylesheet rule for that same property on that same
+ * element, so a night rule saying `--bg: var(--bg-d)` silently lost to the
+ * inline `--bg` and tiles stayed pastel however dark the page got. --bg and
+ * --ink are resolved from these in the stylesheet instead, where the night
+ * rule can win normally.
  */
 const tint = (p) =>
-  `--bg:${p.bg};--ink:${p.ink};--dot:${p.dot};--bg-d:${p.nbg || p.bg};--ink-d:${p.nink || p.ink}`;
+  `--bg-l:${p.bg};--ink-l:${p.ink};--bg-d:${p.nbg || p.bg};--ink-d:${p.nink || p.ink};--dot:${p.dot}`;
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) =>
@@ -541,12 +547,12 @@ class FamilyTasksCard extends HTMLElement {
    *  - plus, when `day` is today, everything still open from before today.
    *    That is the carry-over, and it is computed, not stored.
    */
-  _tasksForDay(day, all) {
+  _tasksForDay(day, all, ignoreFilter) {
     const today = todayYmd();
     const isToday = day === today;
     return all
       .filter((t) => {
-        if (this._filterOwner && t.owner.id !== this._filterOwner) return false;
+        if (!ignoreFilter && this._filterOwner && t.owner.id !== this._filterOwner) return false;
         if (!t.due) return isToday && !t.done; // undated work sits on today
         if (t.due === day) return true;
         return isToday && !t.done && t.due < today;
@@ -983,10 +989,13 @@ class FamilyTasksCard extends HTMLElement {
           });
     root.querySelector(".range").textContent = range;
 
-    // Remaining per person, counted over exactly what is on screen — a number
-    // that disagrees with the tiles under it is worse than no number.
+    // Counted over the visible DAYS but ignoring the owner filter: how much
+    // Leticia has left is a fact about Leticia, not about who the board is
+    // filtered to. Counting the filtered set made every other chip fall to
+    // zero — and a zero renders as a tick, so filtering to one person made
+    // everyone ELSE look ticked and nothing ever appeared to un-tick.
     const visible = new Set();
-    for (const day of days) for (const t of this._tasksForDay(day, all)) visible.add(t.uid);
+    for (const day of days) for (const t of this._tasksForDay(day, all, true)) visible.add(t.uid);
     const remaining = {};
     for (const t of all) {
       // `!t.parent`: a routine counts once, not once per step — otherwise the
@@ -1766,7 +1775,7 @@ class FamilyTasksCard extends HTMLElement {
             ${PALETTE_KEYS.map(
               (k) =>
                 `<button class="pick swatch ${k === draft.color ? "on" : ""}" data-color="${k}"
-                   style="--bg:${PALETTE[k].bg};--dot:${PALETTE[k].dot}" aria-label="${k}"></button>`
+                   style="--bg:${PALETTE[k].bg};--dot:${PALETTE[k].dot};--ink-l:${PALETTE[k].ink}" aria-label="${k}"></button>`
             ).join("")}
           </div>
         </div>
@@ -2439,6 +2448,7 @@ FamilyTasksCard.styles = `
 /* Tiles genuinely invert: a dark tint of their own hue with light text, rather
  * than a dimmed pastel still glowing on a dark page. One class, no re-render —
  * every tinted element already carries both pairs. */
+.task, .scorecard, .chip, .pick.owner { --bg: var(--bg-l); --ink: var(--ink-l); }
 :host(.night) .task,
 :host(.night) .scorecard,
 :host(.night) .chip,
@@ -2917,8 +2927,38 @@ button.tag.claim:hover { filter: brightness(1.15); }
 .pick.on { border-color: #7FD3A6; background: #fff; }
 .pick.owner { background: var(--bg); color: var(--ink); }
 .pick.ico { font-size: 24px; padding: 6px 9px; }
-.pick.swatch { width: 40px; height: 40px; padding: 0; border-radius: 50%; background: var(--bg); box-shadow: inset 0 0 0 4px var(--dot); }
-.pick.swatch.on { border-color: #333; }
+/* Swatches keep their LIGHT colours in both themes — this is a colour picker,
+ * and a swatch that changed with the theme would stop naming the colour being
+ * chosen. That means the selection ring cannot be a colour either: it has to
+ * read against ten different pastels and both page backgrounds, so it is a
+ * ring drawn OUTSIDE the swatch plus a tick, not a border tint. The previous
+ * The previous border-color:#333 was invisible on a dark sheet and easy
+ * to miss on a light one. */
+.pick.swatch {
+  position: relative;
+  width: 42px; height: 42px; padding: 0; border-radius: 50%;
+  border-color: transparent;
+  background: var(--bg); box-shadow: inset 0 0 0 4px var(--dot);
+  transition: transform .16s cubic-bezier(.34,1.56,.64,1);
+}
+.pick.swatch:hover { transform: scale(1.1); }
+.pick.swatch.on {
+  transform: scale(1.12);
+  border-color: transparent;
+  box-shadow:
+    inset 0 0 0 4px var(--dot),
+    0 0 0 3px var(--surface),        /* gap, so the ring never touches the dot */
+    0 0 0 6px var(--ink1);           /* the ring itself, always high contrast */
+}
+.pick.swatch.on::after {
+  content: "✓";
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 19px; font-weight: 900;
+  /* Deep ink of the swatch's own hue, so it is legible on every pastel. */
+  color: var(--ink-l, #2B2621);
+}
+.colors { gap: 12px; padding: 4px 0; }
 .pick.owner.grabs { background: #fff; color: #6B6158; border-style: dashed; border-color: #CFC7BE; }
 .pick.owner.grabs.on { border-style: solid; border-color: #7FD3A6; }
 
