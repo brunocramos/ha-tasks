@@ -42,6 +42,20 @@ const checks = [
   ["night note text",             "#F2DFA6", "#2A2A26", 4.5],
   ["light sheet title",           "#2B2621", "#ffffff", 4.5],
   ["light sheet label",           "#6B6158", "#ffffff", 4.5],
+  // Person filter: selection is a full inversion, so the SELECTED pair is the
+  // tile pair reversed — identical ratio, but assert it so nobody "improves"
+  // the selected fill later without noticing it drops below AA.
+  ["chip selected: mint",         "#D8F5E3", "#256B49", 4.5],
+  ["chip selected: butter",       "#FFF4CC", "#8A6B12", 4.5],
+  ["chip selected: peach",        "#FFE7D3", "#9C5527", 4.5],
+  ["chip selected: sky",          "#D9ECFB", "#245C86", 4.5],
+  ["chip selected: rose",         "#FADCEF", "#8C3670", 4.5],
+  ["chip night sel: mint",        "#193A2A", "#C2EED2", 4.5],
+  ["chip night sel: sky",         "#183044", "#CBE4F8", 4.5],
+  ["All chip light unselected",   "#2B2621", "#ffffff", 4.5],
+  ["All chip light selected",     "#ffffff", "#2B2621", 4.5],
+  ["All chip night unselected",   "#EDEAE5", "#212630", 4.5],
+  ["All chip night selected",     "#212630", "#EDEAE5", 4.5],
 ];
 let bad=0;
 for (const [name, fg, bg, min] of checks) {

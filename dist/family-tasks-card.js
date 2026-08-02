@@ -25,7 +25,7 @@
  *    previous day west of Greenwich, which is exactly where this house is.
  */
 
-const CARD_VERSION = "1.6.0";
+const CARD_VERSION = "1.7.0";
 
 /* ── Pastel palette ────────────────────────────────────────────────────────
  * Chosen to stay legible on the wall iPad at reduced brightness: the tile
@@ -665,7 +665,7 @@ class FamilyTasksCard extends HTMLElement {
             <div class="range"></div>
             <button class="nav" data-nav="1" aria-label="Next">›</button>
           </div>
-          <div class="people"></div>
+          <div class="people" role="radiogroup" aria-label="Filter by person"></div>
         </div>
         <div class="board"></div>
         <div class="panel"></div>
@@ -721,7 +721,10 @@ class FamilyTasksCard extends HTMLElement {
     root.querySelector(".people").addEventListener("click", (e) => {
       const c = e.target.closest(".chip");
       if (!c) return;
-      this._filterOwner = this._filterOwner === c.dataset.owner ? null : c.dataset.owner;
+      this._filterOwner =
+        c.dataset.owner === "__all__" || this._filterOwner === c.dataset.owner
+          ? null
+          : c.dataset.owner;
       this._render();
     });
     root.querySelector(".fab").addEventListener("click", () => this._openDialog(null));
@@ -1004,21 +1007,38 @@ class FamilyTasksCard extends HTMLElement {
       remaining[t.owner.id] = (remaining[t.owner.id] || 0) + 1;
     }
 
-    root.querySelector(".people").innerHTML = this._config.owners
-      .map((o) => {
-        const n = remaining[o.id] || 0;
-        const p = PALETTE[o.color] || PALETTE[DEFAULT_COLOR];
-        const on = this._filterOwner === o.id;
-        return `
-          <button class="chip ${on ? "on" : ""} ${n === 0 ? "clear" : ""}"
-                  data-owner="${esc(o.id)}"
-                  style="${tint(p)}">
-            <span class="ava">${iconMarkup(o.avatar || "🙂")}</span>
-            <span class="who">${esc(o.name || o.id)}</span>
-            <span class="count">${n === 0 ? "✓" : n}</span>
-          </button>`;
-      })
-      .join("");
+    // A single-select filter, so it is built as a real radio group.
+    //
+    // TWO THINGS WERE WRONG BEFORE. A count of zero rendered as "✓", which read
+    // as a ticked checkbox and competed with the actual selection state for the
+    // same visual — hence "I can't tell which one is selected". And with no
+    // filter applied NOTHING was selected, so the control had a state with no
+    // visible answer to "which is on?". There is now an explicit All chip, so
+    // exactly one chip is always selected, and the count is always a number.
+    const total = Object.values(remaining).reduce((a, b) => a + b, 0);
+    const chip = (id, cls, avatar, label, n, on) => `
+      <button class="chip ${cls} ${on ? "on" : ""}" data-owner="${esc(id)}"
+              role="radio" aria-checked="${on}">
+        <span class="ava">${avatar}</span>
+        <span class="who">${esc(label)}</span>
+        <span class="count">${n}</span>
+      </button>`;
+
+    root.querySelector(".people").innerHTML =
+      chip("__all__", "allchip", "👥", "All", total, !this._filterOwner) +
+      this._config.owners
+        .map((o) => {
+          const p = PALETTE[o.color] || PALETTE[DEFAULT_COLOR];
+          return `<span class="chipwrap" style="${tint(p)}">${chip(
+            o.id,
+            "",
+            iconMarkup(o.avatar || "🙂"),
+            o.name || o.id,
+            remaining[o.id] || 0,
+            this._filterOwner === o.id
+          )}</span>`;
+        })
+        .join("");
   }
 
   _renderBoard(all, days) {
@@ -2682,23 +2702,51 @@ ha-card {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
-.people { display: flex; gap: 8px; flex-wrap: wrap; }
+/* ── Person filter ──
+ * Selection is a full INVERSION — the pastel and its deep ink swap places —
+ * not a border tint. A 3px border in the pastel accent was too close to the
+ * pastel chip behind it to read at a glance on a dimmed wall panel, and it is
+ * the sort of difference that vanishes entirely for anyone with reduced colour
+ * vision. Inverting changes the whole shape's weight, so it survives both.
+ *
+ * The contrast is free: --ink on --bg is already the AA-verified tile pair, and
+ * swapping fg/bg gives an identical ratio. */
+.people { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.chipwrap { display: contents; }
 .chip {
   display: flex; align-items: center; gap: 8px; cursor: pointer;
-  border: 3px solid transparent; border-radius: 999px;
-  padding: 6px 14px 6px 8px; background: var(--bg); color: var(--ink);
+  border: 2px solid transparent; border-radius: 999px;
+  padding: 7px 14px 7px 9px;
+  background: var(--bg); color: var(--ink);
   font-size: 15px; font-weight: 700;
-  transition: transform .15s ease, border-color .15s ease;
+  transition: transform .16s cubic-bezier(.34,1.56,.64,1),
+              box-shadow .16s ease, background .16s ease, color .16s ease;
 }
 .chip:hover { transform: translateY(-1px); }
-.chip.on { border-color: var(--dot); }
-.chip .ava { font-size: 22px; line-height: 1; }
-.chip .count {
-  min-width: 24px; height: 24px; padding: 0 6px;
-  display: inline-flex; align-items: center; justify-content: center;
-  background: var(--surface); border-radius: 999px; font-size: 14px; font-weight: 800;
+.chip.on {
+  background: var(--ink); color: var(--bg);
+  transform: translateY(-1px);
+  box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--ink), 0 4px 12px rgba(0,0,0,.22);
 }
-.chip.clear .count { background: rgba(255,255,255,.7); }
+.chip:focus-visible { outline: 3px solid var(--ink1); outline-offset: 3px; }
+.chip .ava { font-size: 21px; line-height: 1; }
+.chip.on .ava { filter: brightness(1.25) saturate(1.1); }
+.chip .count {
+  min-width: 24px; height: 24px; padding: 0 7px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 999px; font-size: 14px; font-weight: 800;
+  /* Translucent so it reads on both the pastel and the inverted deep fill,
+     without needing a second colour pair. */
+  background: rgba(255,255,255,.62); color: var(--ink);
+}
+.chip.on .count { background: rgba(0,0,0,.28); color: var(--bg); }
+:host(.night) .chip .count { background: rgba(0,0,0,.30); }
+:host(.night) .chip.on .count { background: rgba(255,255,255,.22); }
+
+/* The All chip is neutral — it is not a person, and giving it somebody's
+   palette would imply it was. */
+.allchip { --bg: var(--surface); --ink: var(--ink1); box-shadow: inset 0 0 0 1px var(--hair); }
+.allchip.on { box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--ink1), 0 4px 12px rgba(0,0,0,.22); }
 
 /* ── Board ── */
 .board { margin-top: 14px; display: grid; gap: 12px; }
