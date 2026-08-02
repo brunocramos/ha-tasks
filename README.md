@@ -31,10 +31,12 @@ This is the same idea, running locally, on hardware you already own.
 - **Time-of-day bands** — Morning / Afternoon / Evening, with "now" highlighted.
   The single most useful thing for a child who cannot read a clock. Bands only
   appear once something is banded, so a simple board stays simple.
-- **Routines** — a task can hold ordered steps, drawn nested with a progress bar.
+- **Routines** — a task can hold steps, added while you create it, drawn nested
+  with a progress bar.
 - **Rotating chores** — `rotate=` on a series rings it through people, so
   "whose turn is the dishwasher" answers itself.
-- **Claimable tasks** — put work on a shared list marked 🙋 and let someone take it.
+- **Claimable tasks** — a task either has an assignee or it is 🙋 up for grabs;
+  it is one choice in the Who? row, not a separate switch. Tap "Mine!" to take it.
 - **Stars** — per task, not flat, and taken back if you un-tick.
 - **Streaks** — consecutive days cleared, per person.
 - **Late-task alerts** through the critical-alerts engine (optional).
@@ -77,7 +79,7 @@ Two minutes, top and bottom
 | `key` | both | Series / parent identity |
 | `when` | task | `morning`, `afternoon`, `evening` (blank = anytime) |
 | `stars` | task | Reward; blank means 1 |
-| `claim` | task | `1` = anyone can take it |
+| `claim` | task | `1` = up for grabs (lives on the shared list) |
 | `order` | task | Manual position, renumbered in tens |
 | `parent` | task | The `key` of the routine this is a step of |
 | `owner` | template | Which list to materialise into |
@@ -187,6 +189,11 @@ owners:
 | `recurring_list` | — | **Required.** The templates list |
 | `owners` | — | **Required.** `id`, `name`, `list`, `color`, `avatar` |
 | `first_weekday` | `auto` | `auto` follows HA's locale; or name a day |
+
+Mark one owner `shared: true` — that is where 🙋 up-for-grabs work parks. It must
+not be a person's list, or unassigned tasks would count toward their total. With
+no `shared` owner the last one is used, and with a single owner the option is
+hidden rather than offering somewhere meaningless to put it.
 
 **Palette:** `blush` `peach` `butter` `mint` `sage` `sky` `lilac` `rose` `sand`
 `aqua`.

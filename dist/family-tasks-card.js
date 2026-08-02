@@ -25,7 +25,7 @@
  *    previous day west of Greenwich, which is exactly where this house is.
  */
 
-const CARD_VERSION = "1.1.0";
+const CARD_VERSION = "1.2.0";
 
 /* ── Pastel palette ────────────────────────────────────────────────────────
  * Chosen to stay legible on the wall iPad at reduced brightness: the tile
@@ -320,6 +320,22 @@ class FamilyTasksCard extends HTMLElement {
       if (k in DAY_INDEX) return DAY_INDEX[k];
     }
     return firstWeekday(this._hass);
+  }
+
+  /**
+   * The owner that unassigned work parks on.
+   *
+   * An "up for grabs" task cannot sit on a person's list — it would count
+   * toward their remaining total, which is exactly what it is not. Mark one
+   * owner `shared: true` in the card config; otherwise the last owner is used,
+   * since that is conventionally the household/"Everyone" entry. Returns null
+   * when there is only one owner, and the picker then hides the option rather
+   * than offering somewhere meaningless to put it.
+   */
+  _sharedOwner() {
+    const owners = this._config.owners;
+    if (owners.length < 2) return null;
+    return owners.find((o) => o.shared) || owners[owners.length - 1];
   }
 
   _ownerOf(listEntity) {
@@ -621,7 +637,9 @@ class FamilyTasksCard extends HTMLElement {
     for (const day of days) for (const t of this._tasksForDay(day, all)) visible.add(t.uid);
     const remaining = {};
     for (const t of all) {
-      if (!visible.has(t.uid) || t.done) continue;
+      // `!t.parent`: a routine counts once, not once per step — otherwise the
+      // chip disagrees with the day header, which counts the same way.
+      if (!visible.has(t.uid) || t.done || t.parent) continue;
       remaining[t.owner.id] = (remaining[t.owner.id] || 0) + 1;
     }
 
@@ -654,7 +672,10 @@ class FamilyTasksCard extends HTMLElement {
     board.innerHTML = days
       .map((day) => {
         const tasks = this._tasksForDay(day, all);
-        const open = tasks.filter((t) => !t.done).length;
+        // Steps do not add to the count: "get ready for bed" is one thing to
+        // do, and counting its four steps separately makes a tidy day look
+        // like a mountain.
+        const open = tasks.filter((t) => !t.done && !t.parent).length;
         const allDone = tasks.length > 0 && open === 0;
         const isToday = day === todayYmd();
         return `
@@ -778,7 +799,9 @@ class FamilyTasksCard extends HTMLElement {
                </div>`
             : ""}
           <div class="tags">
-            <span class="tag who"><span class="pip"></span>${esc(t.owner.name || t.owner.id)}</span>
+            ${t.claim
+              ? `<span class="tag who grabs">🙋 Up for grabs</span>`
+              : `<span class="tag who"><span class="pip"></span>${esc(t.owner.name || t.owner.id)}</span>`}
             ${t.stars > 0 ? `<span class="tag star">⭐ ${t.stars}</span>` : ""}
             ${t.repeat ? `<span class="tag rep">🔁 ${esc(this._repeatLabel(t.repeat))}</span>` : ""}
             ${carried ? `<span class="tag lateflag">⚠️ ${lateBy} day${lateBy > 1 ? "s" : ""} late</span>` : ""}
@@ -949,12 +972,18 @@ class FamilyTasksCard extends HTMLElement {
             ${this._config.owners
               .map((o) => {
                 const p = PALETTE[o.color] || PALETTE[DEFAULT_COLOR];
-                return `<button class="pick owner ${o.id === draft.owner.id ? "on" : ""}"
+                const on = !draft.claim && o.id === draft.owner.id;
+                return `<button class="pick owner ${on ? "on" : ""}"
                           data-owner="${esc(o.id)}" style="--bg:${p.bg};--ink:${p.ink}">
                           ${iconMarkup(o.avatar || "🙂")}<span>${esc(o.name || o.id)}</span>
                         </button>`;
               })
               .join("")}
+            ${this._sharedOwner()
+              ? `<button class="pick owner grabs ${draft.claim ? "on" : ""}" data-owner="__grabs__">
+                   🙋<span>Up for grabs</span>
+                 </button>`
+              : ""}
           </div>
         </div>
 
@@ -989,14 +1018,6 @@ class FamilyTasksCard extends HTMLElement {
         </div>
 
         <div class="fld">
-          <span>Anyone can take it?</span>
-          <div class="pickrow claims">
-            <button class="pick clm ${draft.claim ? "" : "on"}" data-claim="0">No — assigned</button>
-            <button class="pick clm ${draft.claim ? "on" : ""}" data-claim="1">🙋 Up for grabs</button>
-          </div>
-        </div>
-
-        <div class="fld">
           <span>Colour</span>
           <div class="pickrow colors">
             ${PALETTE_KEYS.map(
@@ -1018,6 +1039,17 @@ class FamilyTasksCard extends HTMLElement {
           <input class="f-icon" type="text" placeholder="…or any emoji / mdi:icon-name" value="${esc(draft.icon)}">
         </div>
 
+        ${draft.parent
+          ? ""
+          : `<div class="fld">
+               <span>Steps <em>(optional)</em></span>
+               <div class="steplist"></div>
+               <div class="steprow">
+                 <input class="f-step" type="text" placeholder="e.g. Brush teeth">
+                 <button class="btn ghost f-stepadd" type="button">Add</button>
+               </div>
+             </div>`}
+
         <div class="sheetbtns">
           ${existing ? `<button class="btn danger f-del">Delete</button>` : `<span></span>`}
           <div class="right">
@@ -1025,9 +1057,6 @@ class FamilyTasksCard extends HTMLElement {
             <button class="btn primary f-save">${existing ? "Save" : "Add"}</button>
           </div>
         </div>
-        ${existing && !existing.parent
-          ? `<button class="btn linky f-addstep">＋ Add a step to this routine</button>`
-          : ""}
         ${existing && existing.repeat
           ? `<button class="btn linky f-stoprep">Stop this task repeating</button>`
           : ""}
@@ -1055,13 +1084,18 @@ class FamilyTasksCard extends HTMLElement {
       });
     pickRow(".bands", ".bnd", (b) => (state.band = b.dataset.band));
     pickRow(".stars", ".str", (b) => (state.stars = parseInt(b.dataset.stars, 10)));
-    pickRow(".claims", ".clm", (b) => (state.claim = b.dataset.claim === "1"));
 
-    q(".owners").addEventListener("click", (e) => {
-      const b = e.target.closest(".owner");
-      if (!b) return;
-      state.owner = this._config.owners.find((o) => o.id === b.dataset.owner);
-      wrap.querySelectorAll(".owner").forEach((x) => x.classList.toggle("on", x === b));
+    // Assignment and "up for grabs" are the same choice, so they are one row:
+    // a task either has an assignee or it does not. "Up for grabs" parks it on
+    // the shared list with the claim flag set.
+    pickRow(".owners", ".owner", (b) => {
+      if (b.dataset.owner === "__grabs__") {
+        state.claim = true;
+        state.owner = this._sharedOwner();
+      } else {
+        state.claim = false;
+        state.owner = this._config.owners.find((o) => o.id === b.dataset.owner);
+      }
     });
     q(".repeats").addEventListener("click", (e) => {
       const b = e.target.closest(".rep");
@@ -1083,6 +1117,59 @@ class FamilyTasksCard extends HTMLElement {
       wrap.querySelectorAll(".ico").forEach((x) => x.classList.toggle("on", x === b));
     });
     q(".f-icon").addEventListener("input", (e) => (state.icon = e.target.value.trim()));
+
+    /* ── Steps ──
+     * Editable while creating, not only afterwards. Existing steps are listed
+     * so the dialog shows the whole routine; new ones are staged locally and
+     * only written when Save succeeds, so cancelling a new task cannot leave
+     * orphaned steps behind on the list. */
+    if (!draft.parent) {
+      state.newSteps = [];
+      state.dropSteps = [];
+      const existingSteps = existing
+        ? this._tasks().filter((t) => t.parent && t.parent === existing.key)
+        : [];
+
+      const drawSteps = () => {
+        const rows = [
+          ...existingSteps
+            .filter((s) => !state.dropSteps.includes(s.uid))
+            .map((s) => `<span class="chip-step" data-uid="${esc(s.uid)}">
+                           ${s.done ? "✓ " : ""}${esc(s.title)}<b>×</b></span>`),
+          ...state.newSteps.map(
+            (t, i) => `<span class="chip-step new" data-idx="${i}">${esc(t)}<b>×</b></span>`
+          ),
+        ];
+        q(".steplist").innerHTML = rows.join("") ||
+          `<span class="stepnone">No steps — this is a plain task.</span>`;
+      };
+      drawSteps();
+
+      const addStep = () => {
+        const v = q(".f-step").value.trim();
+        if (!v) return;
+        state.newSteps.push(v);
+        q(".f-step").value = "";
+        drawSteps();
+        q(".f-step").focus();
+      };
+      q(".f-stepadd").addEventListener("click", addStep);
+      q(".f-step").addEventListener("keydown", (e) => {
+        // Enter adds a step rather than submitting — typing three steps in a
+        // row is the common case and should not need the mouse.
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addStep();
+        }
+      });
+      q(".steplist").addEventListener("click", (e) => {
+        const chip = e.target.closest(".chip-step");
+        if (!chip) return;
+        if (chip.dataset.idx != null) state.newSteps.splice(Number(chip.dataset.idx), 1);
+        else state.dropSteps.push(chip.dataset.uid);
+        drawSteps();
+      });
+    }
 
     const close = () => wrap.remove();
     q(".f-cancel").addEventListener("click", close);
@@ -1109,6 +1196,8 @@ class FamilyTasksCard extends HTMLElement {
           band: state.band,
           stars: state.stars,
           claim: state.claim,
+          newSteps: state.newSteps || [],
+          dropSteps: state.dropSteps || [],
         });
         close();
       } catch (err) {
@@ -1132,12 +1221,6 @@ class FamilyTasksCard extends HTMLElement {
         q(".f-stoprep").addEventListener("click", async () => {
           await this._stopRepeat(existing);
           close();
-        });
-      }
-      if (!existing.parent) {
-        q(".f-addstep").addEventListener("click", async () => {
-          close();
-          await this._addStep(existing);
         });
       }
     }
@@ -1195,7 +1278,43 @@ class FamilyTasksCard extends HTMLElement {
       });
       if (v.repeat) await this._upsertTemplate(key, v);
     }
+    await this._syncSteps(existing, key, v);
     await this._fetchAll();
+  }
+
+  /**
+   * Write the step edits staged by the dialog.
+   *
+   * Runs only after the parent itself saved, so a failure creating the parent
+   * cannot leave steps pointing at a task that does not exist. Removals happen
+   * before additions purely so a rename-and-replace does not briefly show both.
+   */
+  async _syncSteps(existing, key, v) {
+    const drop = v.dropSteps || [];
+    const add = v.newSteps || [];
+    if (!drop.length && !add.length) return;
+
+    const byUid = new Map(this._tasks().map((t) => [t.uid, t]));
+    for (const uid of drop) {
+      const s = byUid.get(uid);
+      if (!s) continue;
+      await this._hass.callService("todo", "remove_item", { entity_id: s.list, item: uid });
+    }
+    for (const title of add) {
+      await this._hass.callService("todo", "add_item", {
+        entity_id: v.owner.list,
+        item: title,
+        description: joinMeta("", {
+          icon: "▫️",
+          color: v.color,
+          parent: key,
+          when: v.band && v.band !== "anytime" ? v.band : "",
+          stars: "0", // the routine carries the reward, not each step
+          key: newKey(),
+        }),
+        due_date: v.due,
+      });
+    }
   }
 
   /**
@@ -1290,88 +1409,6 @@ class FamilyTasksCard extends HTMLElement {
       this.shadowRoot.appendChild(wrap);
       // Focus lands on Keep it, so a stray Enter is harmless.
       setTimeout(() => wrap.querySelector(".c-cancel").focus(), 30);
-    });
-  }
-
-  /**
-   * Add a step to a routine.
-   *
-   * A step is an ordinary task carrying `parent=<the routine's key>`, on the
-   * same list and the same day. Nothing about it is special — it can be ticked,
-   * edited or deleted like any other, and if its parent disappears it simply
-   * becomes a top-level task again rather than being orphaned into invisibility.
-   *
-   * The parent needs a `key` to be pointed at; tasks created before keys were
-   * universal may not have one, so it gets one here.
-   */
-  async _addStep(parent) {
-    let key = parent.key;
-    if (!key) {
-      key = newKey();
-      await this._hass.callService("todo", "update_item", {
-        entity_id: parent.list,
-        item: parent.uid,
-        description: joinMeta(parent.note, { ...parent.meta, key }),
-      });
-    }
-
-    const title = await this._prompt("Add a step", parent.title, "e.g. Brush teeth");
-    if (!title) return;
-    try {
-      await this._hass.callService("todo", "add_item", {
-        entity_id: parent.list,
-        item: title,
-        description: joinMeta("", {
-          icon: "▫️",
-          color: parent.color,
-          parent: key,
-          when: parent.band === "anytime" ? "" : parent.band,
-          stars: "0", // the routine carries the reward, not each step
-          key: newKey(),
-        }),
-        due_date: parent.due || todayYmd(),
-      });
-      await this._fetchAll();
-    } catch (err) {
-      this._toast(`Could not add the step: ${err.message || err}`);
-    }
-  }
-
-  /** A single-field sheet, matching the card rather than window.prompt(). */
-  _prompt(heading, sub, placeholder) {
-    return new Promise((resolve) => {
-      const wrap = document.createElement("div");
-      wrap.className = "modal confirm";
-      wrap.innerHTML = `
-        <style>${FamilyTasksCard.styles}</style>
-        <div class="sheet small">
-          <div class="sheettitle">${esc(heading)}</div>
-          <div class="confirmnote">${esc(sub)}</div>
-          <label class="fld">
-            <input class="p-val" type="text" placeholder="${esc(placeholder)}">
-          </label>
-          <div class="confirmbtns">
-            <button class="btn primary wide p-ok">Add</button>
-            <button class="btn ghost p-cancel">Cancel</button>
-          </div>
-        </div>`;
-      const done = (v) => {
-        wrap.remove();
-        resolve(v);
-      };
-      wrap.querySelector(".p-cancel").addEventListener("click", () => done(null));
-      wrap.querySelector(".p-ok").addEventListener("click", () =>
-        done(wrap.querySelector(".p-val").value.trim() || null)
-      );
-      wrap.querySelector(".p-val").addEventListener("keydown", (e) => {
-        if (e.key === "Enter") done(e.target.value.trim() || null);
-        if (e.key === "Escape") done(null);
-      });
-      wrap.addEventListener("click", (e) => {
-        if (e.target === wrap) done(null);
-      });
-      this.shadowRoot.appendChild(wrap);
-      setTimeout(() => wrap.querySelector(".p-val").focus(), 30);
     });
   }
 
@@ -1684,7 +1721,15 @@ ha-card {
 
 /* ── Task tile ── */
 .task {
+  /* --checkw is the check button plus the gap. The subtask list is indented by
+     exactly that, so steps line up under the title rather than under the tick.
+     It shrinks with the check on narrow screens — at 390px a fixed 52px indent
+     left the steps about 40% of the tile wide. */
+  --checkw: 53px;
   display: flex; align-items: center; gap: 11px; cursor: pointer;
+  /* MUST wrap: .subs is a flex child at 100% width and without this it stays
+     on the same line as the icon and body, squashing both to nothing. */
+  flex-wrap: wrap;
   background: var(--bg); color: var(--ink);
   border-radius: 18px; padding: 11px 13px 11px 11px;
   box-shadow: 0 1px 3px rgba(0,0,0,.07);
@@ -1745,11 +1790,12 @@ ha-card {
 
 /* ── Routine subtasks ── */
 .subs {
-  flex: 1 0 100%; display: flex; flex-direction: column; gap: 5px;
-  margin: 9px 0 0 52px;
+  flex: 1 0 100%; min-width: 0;
+  display: flex; flex-direction: column; gap: 5px;
+  margin: 9px 0 0 var(--checkw);
 }
 .sub {
-  display: flex; align-items: center; gap: 8px; cursor: pointer;
+  display: flex; align-items: center; gap: 8px; cursor: pointer; min-width: 0;
   background: rgba(255,255,255,.55); border-radius: 12px; padding: 6px 10px;
   color: var(--ink);
 }
@@ -1766,6 +1812,7 @@ ha-card {
 
 /* ── Stars & claim ── */
 .tag.star { background: #FFF4CC; color: #8A6B12; }
+.tag.who.grabs { background: rgba(255,255,255,.9); border: 1px dashed currentColor; }
 button.tag.claim {
   border: 0; cursor: pointer; font-family: inherit;
   background: var(--ink); color: #fff;
@@ -1865,6 +1912,30 @@ button.tag.claim:hover { filter: brightness(1.15); }
 .pick.ico { font-size: 24px; padding: 6px 9px; }
 .pick.swatch { width: 40px; height: 40px; padding: 0; border-radius: 50%; background: var(--bg); box-shadow: inset 0 0 0 4px var(--dot); }
 .pick.swatch.on { border-color: #333; }
+.pick.owner.grabs { background: #fff; color: #6B6158; border-style: dashed; border-color: #CFC7BE; }
+.pick.owner.grabs.on { border-style: solid; border-color: #7FD3A6; }
+
+/* ── Steps editor ── */
+.steprow { display: flex; gap: 8px; }
+.steprow input { flex: 1 1 auto; min-width: 0; }
+.steprow .btn { padding: 12px 18px; white-space: nowrap; }
+.steplist { display: flex; flex-wrap: wrap; gap: 6px; }
+.steplist:empty { display: none; }
+.chip-step {
+  display: inline-flex; align-items: center; gap: 7px;
+  background: rgba(0,0,0,.05); border-radius: 999px; padding: 7px 8px 7px 13px;
+  font-size: 14px; font-weight: 700; color: #444; max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.chip-step.new { background: #D8F5E3; color: #256B49; }
+.chip-step b {
+  cursor: pointer; font-weight: 800; font-size: 15px; line-height: 1;
+  width: 22px; height: 22px; flex: 0 0 auto;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%; background: rgba(0,0,0,.10);
+}
+.chip-step b:hover { background: #E4572E; color: #fff; }
+.stepnone { font-size: 13px; color: #9A9089; }
 .sheetbtns { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 4px; }
 .sheetbtns .right { display: flex; gap: 10px; margin-left: auto; }
 .btn {
@@ -1895,8 +1966,14 @@ button.tag.claim:hover { filter: brightness(1.15); }
 @media (max-width: 560px) {
   .board.week { grid-template-columns: 1fr; }
   .title { font-size: 22px; }
-  .task { padding: 10px; gap: 9px; }
+  .task { padding: 10px; gap: 9px; --checkw: 47px; }
   .check { width: 38px; height: 38px; }
+  /* The body must be allowed to be narrow, or a long title forces the tile
+     wider than the column and the whole row overflows. */
+  .body { flex-basis: 0; }
+  .subs { margin-top: 8px; }
+  .sub { padding: 6px 8px; gap: 7px; }
+  .subname { font-size: 13.5px; }
   .icon, .icon .emoji { font-size: 26px; }
   .tname { font-size: 16px; }
   .fab { width: 52px; height: 52px; right: 12px; bottom: 12px; }
